@@ -1,6 +1,6 @@
 # LIVEnPERF Yei Edition, built with the VIBE FM SDK
 
-**Sound first: a professional-sounding instrument made for playing live.** Eleven vintage-inspired synths, seven tuned using
+**Sound first: a professional-sounding instrument made for playing live.** Eleven vintage-inspired synths, most tuned using
 the originals' service documents. By Jimmhy Araya. Free and open source (GPL-3.0-only), built on
 [Jr-106](https://github.com/fabiolopesmusic/Jr-106) by FLM Firmware Lab (Fabio Lopes Music), which is built on
 [Felucca](https://github.com/hugelton/Felucca) by Leo Kuroshita (Hügelton Instruments).
