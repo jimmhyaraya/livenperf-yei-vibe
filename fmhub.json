@@ -1,8 +1,10 @@
 {
-  "what": "Eleven classic-inspired synths in one instrument, 600 presets, all played the same way: 80s polysynths, a three-oscillator synth, FM, phase distortion, organs and drums. Eight knobs a page on the 480 x 320 screen, 16 lit pads, touch, arpeggiator. Built on Jr-106. Beta, tested on a computer.",
+  "what": "Sound first: a professional-sounding instrument made for playing live. Eleven vintage-inspired synths, seven tuned using the originals' service documents: polysynths, FM, phase distortion, organs and drums. Built on Jr-106. Beta, tested on a computer.",
   "displayname": "LIVEnPERF Yei Edition",
   "author": "Jimmhy Araya",
-  "kinds": ["synth"],
+  "kinds": [
+    "synth"
+  ],
   "image": "docs/fmhub.png",
   "color": "#FF453A",
   "sounds": "licensed: J-106 presets, 80s patch data from Ultramaster KR-106 and Jr-106 (GPL-3.0); J-8 presets, Mini-Ju08's patches (GPL-3.0); J-BEAT, Felucca's drum voices (GPL-3.0); the other presets are LIVEnPERF's own. The repository also has CC0 samples (Versilian Studios); this version does not use them."
