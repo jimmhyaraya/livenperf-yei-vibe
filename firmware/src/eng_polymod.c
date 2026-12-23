@@ -1,0 +1,164 @@
+/* SPDX-License-Identifier: GPL-3.0-only
+ * Copyright (C) 2026 Jimmhy Araya */
+/* POLYMOD (J-PRO, engine 15: core.h ENGI_POLYMOD), five voices: the 1978 five-voice polysynth's sound. The engine is
+ * shared with LIVEnPERF: shared/engines/je_pro.c (its description there). Here: where its values are, the pages, the
+ * knobs, the factory sounds.
+ *   WAVA  oscillator A: SAW, PLS, SAWS, PLSS (S: hard-synced to B)
+ *   WAVB  oscillator B: SAW, TRI, PLS, LOW (a low-frequency B: an LFO for POLY MOD, not heard)
+ *   TUNB  B above A, in semitones (LOW: its rate, 0.25 .. 80 Hz)        MIXB  B's level in the mix
+ *   PMOD  the POLY MOD amount; ROUT where it goes: E>A (envelope to A's pitch), B>A, E>PW, B>PW, B>FL, ALL
+ *   CUT   the filter's cutoff; RES its resonance                       P_ED_FX  PW, the pulse's width (0: the square)
+ *   PM_LAW 0: a sound saved before 0.6.4, which plays as it did (pro_render_063); 1: by the service manual (the factory
+ *          sounds and what is saved from them)
+ *   PM_FATK FDEC FSUS FREL  the filter's own envelope, POLY MOD's too (0 0 127 0 without the mark: the volume's)
+ *   PM_TRK KEY TRACK: 0 a fifth an octave (what it always was), 1 none, 2 an octave an octave */
+#define PM_FATK P_FM1_ATK              /* (the retired DIGITAL's operator values: every store keeps them) */
+#define PM_FDEC P_FM1_DEC
+#define PM_FSUS P_FM1_SUS
+#define PM_FREL P_FM1_REL
+#define PM_LAW P_FM2_ATK
+#define PM_TRK P_FM2_DEC
+#define PRO_WAVA P_E0
+#define PRO_WAVB P_E1
+#define PRO_TUNB P_E2
+#define PRO_MIXB P_E3
+#define PRO_PMOD P_E4
+#define PRO_ROUT P_E5
+#define PRO_CUT P_E6
+#define PRO_RES P_E7
+#define PRO_PW P_ED_FX
+#define PRO_FATK PM_FATK
+#define PRO_FDEC PM_FDEC
+#define PRO_FSUS PM_FSUS
+#define PRO_FREL PM_FREL
+#define PRO_LAW PM_LAW
+#define PRO_TRACK(p) ((p)[PM_TRK] == 1 ? 0 : (p)[PM_TRK] == 2 ? 2 : 1)
+#include JE_SRC(je_pro.c)
+#define polymod_fenv pro_fenv          /* (voice.c track_render) */
+enum { PMR_EA = PRO_R_EA, PMR_BA = PRO_R_BA, PMR_EPW = PRO_R_EPW, PMR_BPW = PRO_R_BPW, PMR_BFL = PRO_R_BFL, PMR_ALL = PRO_R_ALL };   /* (yei_panels_five.c) */
+static const char *const N_PM_WA[] = {"SAW", "PLS", "SAWS", "PLSS"};
+static const char *const N_PM_WB[] = {"SAW", "TRI", "PLS", "LOW"};
+static const char *const N_PM_RT[] = {"E>A", "B>A", "E>PW", "B>PW", "B>FL", "ALL"};
+
+static const preset_t POLYMOD_PRESETS[] = {
+    /* name, {WAVA, WAVB, TUNB, MIXB, PMOD, ROUT, CUT, RES}, {A D S R}, fenv, mono (LIVEnPERF's 0..11, as they were;
+     * their glide and transpose: POLYMOD_X; 0.6.4: all retuned for the new laws, the envelope times a little longer
+     * for the volume's, FILTER ENV half, RES for the same feedback) */
+    {"Sync Sweep", {2, 0, 7, 0, 70, 0, 100, 24}, {0, 96, 94, 36}, 10, 1, FX(0, 10, 24, 24)},                  /* P11 */
+    {"Poly Brass", {0, 0, 7, 70, 0, 0, 52, 20}, {18, 86, 103, 46}, 22, 0, FX(0, 20, 12, 30)},
+    {"Bell Mod", {1, 1, 19, 60, 44, 3, 80, 16}, {0, 78, 64, 68}, 6, 0, FX(0, 20, 30, 50)},
+    {"Warm Poly", {0, 3, 12, 0, 18, 3, 60, 14}, {56, 94, 112, 87}, 8, 0, FX(0, 40, 20, 60)},
+    {"Init", {0, 0, 7, 60, 0, 0, 70, 16}, {0, 64, 127, 20}, 0, 0, FX(0, 0, 0, 0)},
+    /* (LIVEnPERF after 1.2.3, Jim 2026-12-13: more factory sounds; after INIT, so the stored numbers stay) */
+    {"Poly Pad", {0, 0, 12, 50, 0, 0, 56, 8}, {66, 94, 116, 87}, 10, 0, FX(0, 40, 20, 60)},
+    {"PWM String", {1, 3, 0, 0, 26, 3, 64, 8}, {47, 94, 121, 77}, 5, 0, FX(0, 30, 16, 50)},
+    {"Bell Pad", {0, 1, 19, 40, 24, 4, 66, 16}, {37, 94, 103, 96}, 5, 0, FX(0, 30, 30, 60)},
+    {"Sync Brass", {2, 0, 5, 0, 36, 0, 60, 16}, {10, 86, 103, 46}, 18, 0, FX(0, 20, 12, 30)},                /* P21 */
+    {"Growl Bass", {2, 0, 7, 40, 76, 1, 78, 32}, {0, 76, 94, 24}, 25, 1, FX(0, 0, 0, 6)},
+    {"Metal Keys", {1, 1, 24, 40, 50, 3, 70, 16}, {0, 78, 50, 58}, 10, 0, FX(0, 20, 24, 40)},
+    {"Sweep Lead", {2, 2, 12, 0, 84, 0, 70, 24}, {2, 86, 112, 40}, 15, 1, FX(0, 0, 30, 26)},
+    /* (Yei Edition: J-PRO's group P, banks 2 and 3) */
+    {"Oct Brass", {0, 0, 12, 60, 0, 0, 50, 16}, {20, 86, 103, 46}, 23, 0, FX(0, 20, 12, 30)},
+    {"Scream Syn", {2, 0, 0, 0, 110, 0, 84, 36}, {0, 86, 103, 36}, 15, 1, FX(0, 0, 26, 24)},
+    {"80s Sync", {2, 2, 0, 40, 64, 0, 80, 16}, {2, 78, 94, 36}, 10, 1, FX(0, 10, 24, 24)},
+    {"Strings 5", {1, 3, 0, 0, 20, 3, 70, 8}, {56, 94, 121, 87}, 4, 0, FX(0, 40, 16, 56)},
+    {"Glass Bell", {1, 1, 24, 30, 110, 1, 95, 8}, {0, 86, 0, 90}, 0, 0, FX(0, 20, 30, 56)},                 /* P31 */
+    {"Clav 5", {1, 0, 12, 40, 0, 0, 80, 24}, {0, 94, 0, 24}, 25, 0, FX(0, 0, 10, 16)},
+    {"Choir Pad", {0, 3, 20, 0, 15, 4, 58, 34}, {56, 94, 112, 87}, 10, 0, FX(0, 40, 20, 60)},
+    {"Fifth Stab", {0, 0, 7, 60, 0, 0, 56, 24}, {0, 78, 62, 26}, 28, 0, FX(0, 10, 16, 24)},
+    {"Pluck 5", {1, 1, 12, 40, 0, 0, 82, 8}, {0, 88, 0, 70}, 15, 0, FX(0, 20, 24, 40)},
+    {"Wow Bass", {0, 0, 12, 60, 0, 0, 30, 50}, {0, 70, 77, 24}, 30, 1, FX(0, 0, 0, 6)},
+    {"Pulse Bass", {1, 2, 12, 50, 0, 0, 40, 24}, {0, 70, 86, 20}, 20, 1, FX(0, 0, 0, 6)},
+    {"Wah Chord", {0, 3, 30, 0, 30, 4, 60, 40}, {0, 64, 127, 36}, 0, 0, FX(0, 20, 16, 30)},
+};
+#define POLYMOD_GL(g) P_GLIDE + 1, (g)   /* ms an octave (voice.c gl_rate): 30 39, 35 49, 38 56 */
+#define POLYMOD_LV(trim) P_LEVEL + 1, 104 + (trim)
+/* (Yei Edition) the rest of each preset, as LADDER_X (eng_ladder.c) */
+static const yei_px_t POLYMOD_X[NELEM(POLYMOD_PRESETS)] = {
+    {{POLYMOD_GL(30), POLYMOD_LV(-11)}},   /* SYNC SWEEP */
+    {{POLYMOD_LV(-22)}},   /* POLY BRASS */
+    {{POLYMOD_LV(-16)}},   /* BELL MOD */
+    {{POLYMOD_LV(-17)}},   /* WARM POLY */
+    {{POLYMOD_LV(-24)}},   /* INIT */
+    {{POLYMOD_LV(-25)}},   /* POLY PAD */
+    {{POLYMOD_LV(-26)}},   /* PWM STRING */
+    {{POLYMOD_LV(-20)}},   /* BELL PAD */
+    {{POLYMOD_LV(-18)}},   /* SYNC BRASS */
+    {{P_TRANS + 1, -24, POLYMOD_LV(-7)}},   /* GROWL BASS */
+    {{POLYMOD_LV(-15)}},   /* METAL KEYS */
+    {{POLYMOD_GL(38), POLYMOD_LV(-11)}},   /* SWEEP LEAD */
+    {{POLYMOD_LV(-22)}},   /* OCT BRASS */
+    {{POLYMOD_GL(35), POLYMOD_LV(-11)}},   /* SCREAM SYN */
+    {{POLYMOD_GL(30), POLYMOD_LV(-13)}},   /* 80S SYNC */
+    {{P_LD_PIT + 1, 1, P_LRATE + 1, 84, POLYMOD_LV(-27)}},   /* STRINGS 5 */
+    {{POLYMOD_LV(-18)}},   /* GLASS BELL */
+    {{P_ED_FX + 1, 40, POLYMOD_LV(-22)}},   /* CLAV 5 */
+    {{POLYMOD_LV(-17)}},   /* CHOIR PAD */
+    {{POLYMOD_LV(-15)}},   /* FIFTH STAB */
+    {{POLYMOD_LV(-20)}},   /* PLUCK 5 */
+    {{P_TRANS + 1, -24, POLYMOD_LV(-3)}},   /* WOW BASS */
+    {{P_TRANS + 1, -24, P_ED_FX + 1, 20, POLYMOD_LV(-10)}},   /* PULSE BASS */
+    {{POLYMOD_LV(-17)}},   /* WAH CHORD */
+};
+/* (0.6.4) .. and its filter envelope, POLY MOD's (PM_FATK DEC SUS REL), and KEY TRACK (PM_TRK) */
+static const uint8_t POLYMOD_FE[NELEM(POLYMOD_PRESETS)][5] = {
+    {0, 102, 30, 60, 2},       /* SYNC SWEEP: as two sync sounds of the original, measured (A from +2.0 octaves over B
+                                * down to +0.5 in 0.8 s; the cutoff follows the key, ~18 times the note) */
+    {50, 92, 86, 50, 0},       /* POLY BRASS */
+    {0, 86, 40, 74, 2},        /* BELL MOD */
+    {66, 98, 100, 86, 0},      /* WARM POLY */
+    {0, 84, 64, 50, 0},        /* INIT */
+    {80, 102, 100, 88, 0},     /* POLY PAD */
+    {60, 96, 100, 78, 0},      /* PWM STRING */
+    {50, 100, 80, 96, 2},      /* BELL PAD */
+    {46, 94, 72, 50, 0},       /* SYNC BRASS */
+    {0, 86, 70, 40, 0},        /* GROWL BASS */
+    {0, 82, 30, 60, 2},        /* METAL KEYS */
+    {76, 112, 40, 60, 0},      /* SWEEP LEAD */
+    {54, 94, 82, 50, 0},       /* OCT BRASS */
+    {0, 110, 50, 50, 0},       /* SCREAM SYN */
+    {0, 98, 0, 50, 0},         /* 80S SYNC */
+    {66, 96, 100, 86, 0},      /* STRINGS 5 */
+    {0, 90, 0, 90, 2},         /* GLASS BELL */
+    {0, 90, 0, 30, 2},         /* CLAV 5 */
+    {70, 98, 96, 86, 0},       /* CHOIR PAD */
+    {0, 84, 34, 30, 0},        /* FIFTH STAB */
+    {0, 82, 0, 70, 2},         /* PLUCK 5 */
+    {56, 84, 60, 30, 0},       /* WOW BASS */
+    {0, 80, 60, 30, 0},        /* PULSE BASS */
+    {0, 84, 64, 50, 0},        /* WAH CHORD */
+};
+static void polymod_preset_x(int16_t *p, uint32_t pi)
+{
+    uint32_t i;
+    for (i = 0; i < 4u; i++)
+        p[PM_FATK + i] = POLYMOD_FE[pi][i];
+    p[PM_TRK] = POLYMOD_FE[pi][4];
+    p[PM_LAW] = 1;
+}
+#undef POLYMOD_GL
+#undef POLYMOD_LV
+
+/* (polymod_spread: engines.c yei_uni_spread, Yei Edition: voice.c has moved ph[0] already) */
+
+static const engine_t ENG_POLYMOD = {
+    .name = "POLYMOD",
+    .page_title = {"OSC", "MOD+FLT"},
+    .edit = {
+        {"WAVA", F_ENUM, 0, 3, 0, N_PM_WA, 0},
+        {"WAVB", F_ENUM, 0, 3, 0, N_PM_WB, 0},
+        {"TUNB", F_INT, 0, 36, 7, 0, "st"},
+        {"MIXB", F_PCT, 0, 127, 60, 0, 0},
+        {"PMOD", F_PCT, 0, 127, 0, 0, 0},
+        {"ROUT", F_ENUM, 0, 5, 0, N_PM_RT, 0},
+        {"CUT", F_CUTOFF, 0, 127, 70, 0, 0},
+        {"RES", F_PCT, 0, 127, 20, 0, 0},
+    },
+    .presets = POLYMOD_PRESETS,
+    .npresets = NELEM(POLYMOD_PRESETS),
+    .knob = {P_E4, P_E6, P_E7, P_REL},
+    .poly = 5,                     /* (Yei Edition: J-PRO, five voices; LIVEnPERF: 0, all) */
+    .note_on = pro_note_on,
+    .amp = pro_amp,
+    .render = pro_render,
+};

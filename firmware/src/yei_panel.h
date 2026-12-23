@@ -1,0 +1,115 @@
+/* SPDX-License-Identifier: GPL-3.0-only
+ * Copyright (C) 2026 Fabio Lopes Music (FLM Firmware Lab)
+ * LIVEnPERF Yei Edition: the panel framework's shared types (jr106.c is the framework; one yei_panel_t per synth,
+ * yei_panels_*.c). The selected track's engine picks the panel (yei_panel_for); 0 = Felucca as ever.
+ *
+ * A panel: 3 pages of 8 knobs (KNOB BANK cycles them, then the PADS page: the 16 pads drawn, jr106.c
+ * jr_center_pads), 16 pads (since 0.6 only pad 16, TAP, belongs to the framework: jr106.c handles it before the table
+ * and draws its own name and LED, so a table leaves pads[15] YEI_PAD_FREE and its pad_press / pad_lit never see 15; the
+ * others, pad 1 too, KNOBS before, are the synth's switches: pad_press / pad_lit; pads 1 and 3 a function of the
+ * synth's that no other pad or button has; a pad with no name is free: dark, no function, YEI_PAD_FREE), the colours
+ * of the screen's bands, its logo and what SEQ does (seq_btn).
+ *
+ * yei_knob_t.param: a track parameter P_xxx (P_E0..P_E7 or a common one), or one of the YEI_K_* below (the globals
+ * and the few knobs that are more than one parameter). show: 0 the value as 0.0 .. 10.0 over [max(0, min), max] (a
+ * depth that is signed underneath turns one way only, as Jr-106's), 1 the engine's enum names (desc; an F_ENUM
+ * parameter always shows its names), 2 signed (-10.0 .. +10.0 over [min, max], the bar from its centre). (0.5) 3 signed, its value
+ * in the engine's own words (a TUNE in semitones: -7 ST).
+ * lab "" (or 0): an empty knob (no bar, the knob does nothing).
+ * pad_lit: the pad's light: 0 dark, 1 full, 2..100 that percentage of it. The rule for every pad (0.6, JJ): an on / off
+ * function dark / full; two or more options, none of them an "off", even steps from the least to full (ypn_step,
+ * yei_panels_common.h); an off among them dark and the others so; one of several pads chosen (waves, registrations) full,
+ * the others dark; a pad with one action (a drum, TAP) always lit */
+#pragma once
+#include <stdint.h>
+
+/* the parts the panels' tables use (the layout below is the contract: fields are only ever added at the end) */
+typedef struct { const char *lab;   /* 3-letter label under the bar, e.g. "FRQ" */
+                 const char *name;  /* long name, e.g. "VCF LFO" */
+                 uint8_t param;     /* P_xxx index of the track parameter it edits (P_E0..P_E7 or a track param) */
+                 uint8_t show;      /* 0: 0.0-10.0 value, 1: the engine's enum names (desc), 2: signed, 3: signed in the engine's words */
+                 uint16_t col;      /* RGB565 bar colour, 0 = the page's */ } yei_knob_t;
+typedef struct { const char *name; uint16_t col; yei_knob_t k[8]; } yei_page_t;
+typedef struct { const char *name; uint32_t col;                  /* pad LED colour 0xRRGGBB: the synth's (YEI_PAD_RED: TAP's alone) */
+                 const char *lab;   /* (added) its label on the PADS page, 0 = name: a word up to ~30 px of AF_S
+                                     * ("CHO"), or two ("LFO TRIG": a line each, split at the last space) */
+} yei_pad_t;
+/* a free pad (pad 16 in the tables: the framework's TAP): no name, dark, pad_press never called */
+#define YEI_PAD_FREE {0, 0, 0}
+typedef struct yei_panel {
+    uint8_t engi;                   /* ENGI_xxx this panel drives */
+    const char *logo;               /* "J-106", "J-MINI", "J-PRO", "J-FISA", "J-C80" (drawn in the striped logo style) */
+    const char *model;              /* bottom band text: NO trademarks (the per-group text below) */
+    uint16_t band, band2, seg;      /* RGB565: preset band, bottom band, 7-segment digits */
+    yei_page_t pg[3];
+    yei_pad_t pad[16];
+    void (*pad_press)(int i);       /* pads 1..16 as 0..15 in the SWITCHES layer (15 TAP is the framework's, never
+                                     * passed) */
+    int  (*pad_lit)(int i);         /* the pad's light: 0 dark, 1 full, 2..100 % (above) */
+    void (*seq_btn)(int which, int held); /* which 0: SEQ, the synth's function (may be 0; 0.6: SEQ PLAY, 1, steps the synths). held: 1 pressed, 0 let go,
+                                     * -1 cancelled (a load, a save, another synth, patch or screen while held: back as
+                                     * before, nothing done; the release that follows is not passed) */
+    /* (added) optional, 0 = none: a short state on the status bar left of the page name (J-106: the chorus) */
+    const char *(*status)(void);
+    const char *seq_name[2];        /* (Yei 0.4, QA UI-05) what SEQ does, on the PADS page ([1]: SEQ PLAY's up to 0.5, none) */
+} yei_panel_t;
+extern const yei_panel_t YEI_P106, YEI_PMONO, YEI_PFIVE, YEI_PCOMBO, YEI_P80, YEI_PCZ, YEI_PB3, YEI_PBEAT, YEI_PJ8, YEI_PDX7, YEI_POBX;   /* yei_panels_*.c */
+const yei_panel_t *yei_panel_for(uint8_t engi);   /* 0 = not a Yei synth */
+
+/* yei_knob_t.param past the track's parameters (P_COUNT < 128): the knobs that are not one track parameter */
+#define YEI_K_VOLUME  0xF0u        /* the overall level (smk_master 0..1023), 0.0 .. 10.0 */
+#define YEI_K_REVTYPE 0xF1u        /* the reverb: ROOM HALL SPRING, each with its size and damping fixed (globals) */
+#define YEI_K_DLYTYPE 0xF2u        /* the delay's TYPE (G_JDTYPE: MONO PING-PONG STEREO ANALOG) */
+#define YEI_K_DLYTIME 0xF3u        /* the delay's TIME (G_JDTIME) */
+#define YEI_K_TUNE    0xF4u        /* fine tune, global, in cents (G_TUNE) */
+#define YEI_K_ENV     0xF5u        /* P_ED_FLT's amount 0.0 .. 10.0; its sign is a pad's (yei_env_flip): "ENV -" */
+#define YEI_K_PWM     0xF6u        /* J-106: the pulse width (P_E1, MAN) or its LFO depth (P_LD_SHP, LFO): pad PWM */
+#define YEI_K_W2      0xF7u        /* J-MINI (Yei 0.3): OSC 2's wave alone (P_E1's bits 0-1, eng_ladder.c WAV2: SAW TRI SQR
+                                    * PLS), its interval (the bits above: pads 9..11) kept */
+
+/* J-FISA's COMBO registrations (its pads: yei_panels_combo.c) by the pads' names */
+static const char *const JR_CRN[8] = {"GARAGE", "SKA", "SURF", "PSYCH", "BRIGHT", "MELLOW", "DEEP", "SOLO"};
+static const uint8_t JR_CRG[8] = {20, 18, 19, 22, 17, 23, 21, 16};   /* eng_wheel.c C-FUL C-STR C-RED C-MIX C-248
+                                                                    * C-SFT C-BAS C-FLT */
+
+/* ---- the preset numbers (yei_store.c, yei_order_*, the web editor): group * 64 + bank * 8 + number ----
+ * (Yei 0.3: the store's keys only; the player sees each synth's list numbered 1..N, J-106 A B C D in a row, USER 1..32:
+ * jr106.c jr_lin / jr_list_at) 
+ * A B C D: J-106 (JUNO's 256 factory patches), M: J-MINI, P: J-PRO, O: J-FISA, E: J-C80 (each engine's own preset
+ * table, the first 64 at most; an engine missing from the build: an empty group, skipped), U: the user's (Felucca's 32
+ * user slots, banks 1..4: a slot holding a sound of a Yei synth). A number whose slot holds nothing is skipped by < / >.
+ * (J-C80's E came in before U: U's numbers moved from 448..511 to 512..575; the store never keeps a version of a U
+ * number, only an order may name one, and a stored order's numbers past it follow in natural order) */
+#define YEI_GSIZE 64u
+enum { YEI_GA, YEI_GB, YEI_GC, YEI_GD, YEI_GM, YEI_GP, YEI_GO, YEI_GE, YEI_GU, YEI_GZ, YEI_GH, YEI_GR, YEI_GT, YEI_GJ,
+       YEI_GX, YEI_GQ, YEI_NGRP };   /* (0.6: J-8's J 832..895, J-OBX's X 896..959, J-DX7's Q 960..1023) */
+/* (0.4: J-CZ1 Z and J-B3 H after U, so no number before them moves: U stays 512..575; Z 576.., H 640..) */
+/* (0.5: J-BEAT's R after H: 704..767; J-TAPE's T after R: 768..831, its synth left in 0.6 (Jim): T stays, empty,
+ * so the store's keys and order chunks stay as 0.5 wrote them) */
+#define YEI_NPRESET (YEI_NGRP * YEI_GSIZE)          /* 1024 numbers, 0..1023 */
+#define YEI_NONE 0xFFFFu                             /* no preset number (a sound from elsewhere) */
+#define YEI_NOENG 0xFFu                              /* a group without an engine (U; one not in this build) */
+typedef struct {
+    char letter;                    /* 'A' .. 'E', 'U' */
+    const yei_panel_t *panel;       /* the synth it plays (U: the slot's sound's) */
+    uint8_t engi;                   /* the engine whose presets it holds, YEI_NOENG: none (U: the user slots) */
+    uint16_t first, count;          /* the engine's presets first .. first + count - 1 (count 0: all, up to 64) */
+    const char *model;              /* the bottom band's text for it (0: the panel's model) */
+    uint32_t col;                   /* its colour, 0xRRGGBB (pad 3 GROUP's until 0.3) */
+} yei_group_t;
+
+/* the FX page every synth can share (J-106's): VOLUME, the reverb's type and level, the delay's type, time and level,
+ * DRIVE and (0.6) the preset's LEVEL, the last knob on every synth. In a table: {"FX", YEI_FX_COL, YEI_FX_KNOBS} */
+#define YEI_FX_COL RGB(86, 150, 255)
+/* (0.6, JJ: no white pads) every pad of a synth is its one colour, saturated enough not to look white on the LEDs (they
+ * emit in proportion to the value: 0x9696FF there is a pale lavender); TAP a pure red no synth's comes near */
+#define YEI_PAD_RED 0xFF0000u
+#define YEI_FX_KNOBS {{"VOL", "VOLUME", YEI_K_VOLUME, 0, 0}, {"RTY", "REV TYPE", YEI_K_REVTYPE, 1, 0},          \
+                      {"REV", "REV LEVEL", P_REV, 0, 0}, {"DTY", "DLY TYPE", YEI_K_DLYTYPE, 1, 0},              \
+                      {"TIM", "DLY TIME", YEI_K_DLYTIME, 0, 0}, {"DLY", "DLY LEVEL", P_DLY, 0, 0},              \
+                      {"DRV", "DRIVE", P_DIST, 0, 0}, {"LVL", "LEVEL", P_LEVEL, 0, 0}}
+
+/* what the panels' functions may call (jr106.c, the framework; the panels are included after it):
+ *   yei_put(P_xxx, v)   a track parameter of the selected track set (motion recorded, the patch marked changed *)
+ *   yei_manual()        the ADSR where the four faders stand (MANUAL), all four taken over
+ *   ui_say(a, b), ui_message(s)   the status bar's message; TSEL the selected track (t->p[P_xxx] its values) */

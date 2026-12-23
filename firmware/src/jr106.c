@@ -1,0 +1,2543 @@
+/* SPDX-License-Identifier: GPL-3.0-only
+ * Copyright (C) 2026 Fabio Lopes Music (FLM Firmware Lab)
+ * Jr-106: the SMK-37 Pro's panel and screen for the JUNO engine (eng_juno.c), as the approved panel map has them.
+ * LIVEnPERF Yei Edition: the same panel made table-driven, one yei_panel_t per synth (yei_panel.h, yei_panels_*.c):
+ * J-106 (JUNO), J-MINI (LADDER), J-PRO (POLYMOD), J-FISA (WHEEL), J-C80 (DUAL). The selected track's engine picks the panel
+ * (yei_panel_for); active while that track plays a Yei synth and the screen is on HOME with no menu, layer or dialog
+ * open (jr_active). Anything else is Felucca as ever.
+ *   K1..K8      three pages of the panel's (yei_page_t), KNOB BANK cycles them (0.6: pad 1 no more), each in its colour,
+ *               then (Yei 0.3) the PADS page: the 16 pads drawn as their LEDs show them, each with its name
+ *               (jr_center_pads); the knobs there still edit the page shown before it (FX), its knob's line on top.
+ *               Continuous values read 0.0 .. 10.0, as the Juno's panel (the 128 steps underneath); the Jr-106's own
+ *               acceleration (jr_kaccel: a click at a time, a step; a turn in ~1.8 s, the whole travel) and the values
+ *               gliding to where the knob put them (jr_glide). J-106: VCF (orange) FREQ RES ENV KYBD VCF-LFO HPF
+ *               LFO-RATE LFO-DELAY; DCO (red) DCO-LFO PWM SUB NOISE VCA-LEVEL PORTA TUNE (K8 empty); FX (blue) VOLUME
+ *               REV-TYPE REV-LEVEL DLY-TYPE DLY-TIME DLY-LEVEL DRIVE INSERT (yei_panels_106.c)
+ *   FADER 1..4  ENV bank: the selected track's A D S R, each taking over once it reaches the patch's value (the
+ *               envelope view, for a moment: the patch's in grey, the faders' in colour, an arrow on each fader still
+ *               to move); FADER BANK: ENV <-> FX, VOLUME REV-LEVEL DLY-LEVEL CHORUS (0.6; DRIVE before, and on J-BEAT:
+ *               jr_ffx, main.c); (Yei 0.3) the footer always says which: FADERS ENV / FX (jr_draw_fbank)
+ *   PADS        SWITCHES layer: (0.6) pad 16, TAP, the framework's, whatever the panel's table holds
+ *               there (jr_pad_def), the others the synth's (pad_press / pad_lit; a pad with no name is free: dark,
+ *               nothing). PATCH layer (PATCH tapped): the list being played, top row = its pages
+ *               of 8 (1-8 9-16 .. 57-64), bottom row = the 8 presets of the page, OCT- / OCT+ = the 64 before / after
+ *               (J-106: 65-128 ..), past a list's ends the list before / after (J-FAV too; an empty one is skipped)
+ *   LISTS       (Yei 0.3: no groups, no banks for the player) each synth's presets numbered 1..N in a row: J-106 1..256
+ *               (its groups A B C D), J-MINI (M), J-PRO (P), J-FISA (O), J-C80 (E) ..; (0.6, JJ) J-FAV 1..32 (U, USER before:
+ *               the player's favourites, any synth's sound saved with WRITE; empty as shipped: a stop that says so).
+ *               SEQ REC / SEQ PLAY, or > / < held: the next / previous list (J-106 J-MINI J-PRO J-FISA J-C80 J-CZ1 J-B3 J-BEAT J-FAV, round), on its
+ *               preset played last (RAM), else its first. MIDI Program Change n: the list's n + 1
+ *   PATCH       tap: the PATCH layer; held: the menu (Felucca's HOME; Yei: RESTORE ALL there). < / > and K4 on Felucca
+ *               pages: the presets of the list being played (round inside it), in the order yei_order_at gives
+ *               (yei_store.c; the web editor sets it)
+ *   BT          tap: SAVE in place (the user's version of the preset, yei_store_save; a USER preset: its slot again);
+ *               held 2 s: WRITE, save as (into USER: top pads its pages 1-8 .. 25-32, bottom pads the number)
+ *   ARP         (Yei 0.3) tap: the arpeggiator on / off (pad 15's before; its LED lit while on, the beat while it
+ *               plays); held JR_LR_HOLD: its settings pages (Felucca's ARP pages, as the button opened them before)
+ *   NOTE REPEAT (Yei 0.3) HOLD: a tap on / off (pad 14's before), its LED lit while on (jr_hold_btn)
+ *   SEQ         the synth's (panel->seq_btn). (0.6, JJ) SEQ PLAY tapped: the synth before, SEQ REC tapped: the synth
+ *               after (as < / > held), both together: J-FAV (Jim). No sequencer:
+ *               on Felucca's pages too they are the synth's, in the menu nothing (jr_seq_guard); no step ever plays
+ *               (seq.c seq_play), nothing is recorded (song.rec off)
+ *   SEQ REC     held 2 s: BACK TO FACTORY (yei_store_reset: the preset's user's version deleted, the factory sound
+ *               loaded again; refused: it says so); (0.6) a tap: the next synth
+ *   WRITE       an occupied USER slot: the first tap asks ("FAV 23 USED: TAP AGAIN"), the second replaces it
+ *   MOD wheel   vibrato from the LFO (voice.c), as pushing the Juno's bender lever
+ * Every preset load goes through yei_store_load first (the user's version, when there is one; the EDITED tag).
+ * Preset numbers (yei_panel.h; inside, never shown since 0.3): group * 64 + bank * 8 + number, groups A B C D M P O E U. */
+#if (BOARD_SMK37 || defined(JR_HOST)) && FELUCCA_JUNO
+#define JR106 1
+#if defined(JR_HOST) && !BOARD_SMK37                /* tests/yei_render.c: the screen alone, on the host */
+static int32_t smk_master = 724;
+static volatile uint8_t smk_pad_jr, smk_k1_jr;
+static volatile uint16_t smk_pad_hits, smk_pad_fn;
+static volatile uint8_t smk_pad_tap, smk_tap_n;
+static volatile uint32_t smk_tap_ms[4];
+static int16_t jr_host_fader[4];
+static uint8_t smk_fbank;                             /* (ui_input.c's on the SMK: FADER BANK 0 ENV, 1 FX) */
+#define SMK_ENC_MASTER 0u
+#define SMK_BTN_KNOB_BANK 0u
+#define JR_FADER(i) jr_host_fader[i]
+#define fm1__lock() 0u
+#define fm1__unlock(k) ((void)(k))
+#define padled_set(...) ((void)0)
+#else
+#define JR_FADER(i) fm1_in.fader[i]
+#endif
+#include "yei_panel.h"
+#define YEI_NPRESETS YEI_NPRESET                     /* the store's key space: every preset number (yei_panel.h) */
+#include "yei_store.h"
+#include "yei_logos.h"                               /* tools/gen_jr_logo.py: the "Yei" signature (YEI_SIG_*) */
+static int up_store(uint32_t k, const char *name);  /* (upreset.c) */
+static void sv_say(const char *wait, const char *done, const char *arg);   /* (.., 0.6: a save that waits for silence) */
+static int jr_user_info(uint32_t k, char *name);    /* (upreset.c: 1 = slot k holds a Yei synth's sound, its name) */
+static void apply_preset_rec(track_t *t, uint32_t pi, const preset_t *over);   /* (ui.c) */
+
+#ifndef ENGI_WHEEL
+#define ENGI_WHEEL 7u                                /* (engines.c: WHEEL, J-FISA's engine) */
+#endif
+#ifdef ENGI_LADDER                                   /* (an engine not in this build: its group is empty) */
+#define YEI_E_MONO ENGI_LADDER
+#else
+#define YEI_E_MONO YEI_NOENG
+#endif
+#ifdef ENGI_POLYMOD
+#define YEI_E_FIVE ENGI_POLYMOD
+#else
+#define YEI_E_FIVE YEI_NOENG
+#endif
+#ifdef ENGI_DUAL
+#define YEI_E_80 ENGI_DUAL
+#else
+#define YEI_E_80 YEI_NOENG
+#endif
+#define JR_NUSER 32u                   /* U group: Felucca's user slots, banks 1..4 */
+/* the groups: A B C D the JUNO's 256 (the Juno-106's, the Juno-60's), M P O E each synth's own, U the user's */
+static const yei_group_t YEI_GROUPS[YEI_NGRP] = {
+    {'A', &YEI_P106, ENGI_JUNO, 0, 64, "106", 0xFF6E14},
+    {'B', &YEI_P106, ENGI_JUNO, 64, 64, "106", 0xFFC800},
+    {'C', &YEI_P106, ENGI_JUNO, 128, 64, "60", 0x3CDC3C},
+    {'D', &YEI_P106, ENGI_JUNO, 192, 64, "60", 0x00AAFF},
+    {'M', &YEI_PMONO, YEI_E_MONO, 0, 0, "MINI", 0x00FF64u},
+    {'P', &YEI_PFIVE, YEI_E_FIVE, 0, 0, "PRO", 0xFFD900u},
+    {'O', &YEI_PCOMBO, ENGI_WHEEL, 5, 24, "FISA", 0xFF3000u},    /* WHEEL_PRESETS[5..28] (eng_wheel.c WHEEL_COMBO_P0) */
+    {'E', &YEI_P80, YEI_E_80, 0, 0, "C80", 0xCF00FFu},
+    {'U', 0, YEI_NOENG, 0, JR_NUSER, "FAV", 0xC8C8C8},     /* (0.6, JJ) J-FAV: the player's favourites (was USER) */
+    {'Z', &YEI_PCZ, ENGI_PHASE, 0, 0, "CZ1", 0x00D2D2u},     /* (0.4) J-CZ1: PHASE_PRESETS (eng_phase.c, Yei's) */
+    {'H', &YEI_PB3, ENGI_TONE, 0, 0, "B3", 0xFF8C1Eu},      /* (0.4) J-B3: TONE_PRESETS (eng_tone.c) */
+    {'R', &YEI_PBEAT, ENGI_DRUM, 0, 0, "BEAT", 0xFF2D8Cu},   /* (0.5) J-BEAT: DRUM_PRESETS (eng_drum.c, Yei's kits) */
+    {'T', 0, YEI_NOENG, 0, 0, "", 0},                     /* (0.5's J-TAPE, left in 0.6 (Jim): empty, its numbers kept) */
+    {'J', &YEI_PJ8, ENGI_JU8, 0, 0, "8", 0xFF5050u},      /* J-8: JU8_PRESETS (eng_ju8.c), 832..895 */
+    {'X', &YEI_POBX, ENGI_OBX, 0, 0, "OBX", 0x9696FFu},   /* J-OBX: OBX_PRESETS (eng_obx.c), 896..959 */
+    {'Q', &YEI_PDX7, ENGI_FM6, 0, 0, "DX7", 0x50FFB4u},   /* J-DX7: DX7_PRESETS (yei_dx7_patches.h; eng_fm6.c), 960..1023 */
+};
+
+static uint8_t jr_page;                /* the knob page: 0 1 2 */
+static uint8_t ypn_which;               /* (yei_panels_common.h, 0.5: the SEQ (0) / SEQ PLAY (1) a seq_btn call is for) */
+static void ypn_drop(void);
+static void ypn_swap(int own);
+static void ypn_poll(void);
+static uint8_t jr_plv;                 /* (Yei 0.4, JJ) PARA: every parameter of the synth at once, its three pages in
+                                        * three columns (jr_center_list); the knobs still edit jr_page's */
+static uint8_t jr_pads;                /* (Yei 0.3) the PADS page shown, after the last knob page: the knobs still
+                                        * edit jr_page's (the page shown before it) */
+static uint8_t jr_patch;               /* pads: 0 SWITCHES, 1 PATCH */
+static uint8_t jr_write;               /* 1: WRITE (BT held) is choosing the U slot */
+static uint8_t jr_wr_arm;              /* WRITE: 1 + the occupied U slot tapped once (tapped again: replaced) */
+static uint8_t jr_plist, jr_ppage;     /* (Yei 0.3) PATCH / WRITE: the list browsed (JR_L*: a synth's, USER) and its
+                                        * page of 8 (0: 1-8, 1: 9-16 ..; WRITE: USER's) */
+static uint16_t jr_last[12];            /* (Yei 0.3) each list's preset played last, + 1 (0: none yet; RAM only) */
+static uint8_t jr_dirty;               /* the patch was changed since it was loaded (the asterisk: the Juno's MANUAL) */
+static uint16_t jr_dirty_of;           /* .. the patch that held for (another load, by any path, clears it) */
+static int8_t jr_lr_d;                 /* < (-1) / > (1) down since jr_lr_ms (fm1_ms), 0 none; jr_lr_fired: its hold done */
+static uint8_t jr_lr_fired;
+static uint32_t jr_lr_ms;
+static uint8_t jr_was;                 /* jr_active on the last pass */
+static uint8_t jr_view, jr_hot, jr_view_t;   /* screen: 0 the bars, 2 the envelope (a moment); the control; frames left */
+static char jr_name[16], jr_val[24];   /* the fader moved last and its value (the envelope view) */
+static uint8_t jr_fhot;                /* .. which one */
+static const yei_panel_t *jr_pshown;   /* the panel the page / knob were for (another: page 1, knob 1) */
+#ifdef JR_HOST
+static const yei_panel_t *jr_force;    /* (tests/yei_render.c: a panel drawn whatever the track plays) */
+#endif
+#define JR_VIEW_T 67u                  /* ~2 s of the envelope view (0.3.1, JJ; 0.3: 50, ~1.5 s), then the bars again */
+/* REV TYPE: ROOM HALL SPRING (G_RTYPE 0, 2, 1), each with its size and damping fixed (as the System-8's types) */
+/* REV TYPE (0.5, JJ: more types): the three models (G_RTYPE 0 ROOM, 1 SPRING, 2 HALL) with their size and damping set */
+#define JR_NRT 7
+static const char *const JR_RTN[JR_NRT] = {"ROOM", "HALL", "SPRING", "PLATE", "CATHEDRAL", "AMBIENCE", "STUDIO"};
+static const uint8_t JR_RTG[JR_NRT] = {0, 2, 1, 2, 2, 0, 0}, JR_RSZ[JR_NRT] = {60, 85, 70, 50, 127, 28, 42},
+                     JR_RDP[JR_NRT] = {70, 60, 45, 20, 40, 85, 55};
+static uint8_t jr_caught, jr_fpos[4] = {0xFF, 0xFF, 0xFF, 0xFF};   /* the faders that took over the ADSR; where they stand */
+static uint16_t jr_caught_of = 0xFFFF;                           /* .. for this patch (another one: none) */
+static uint32_t jr_load_gen = 1;       /* bumped by every load of the framework (the same number again too: BACK TO
+                                        * FACTORY, PATCH to the patch playing, RESTORE ALL) */
+static uint32_t jr_caught_gen;         /* .. jr_caught_of's load (another load of the same number: none caught) */
+
+const yei_panel_t *yei_panel_for(uint8_t engi)
+{
+    static const yei_panel_t *const P[11] = {&YEI_P106, &YEI_PMONO, &YEI_PFIVE, &YEI_PCOMBO, &YEI_P80, &YEI_PCZ, &YEI_PB3,
+                                            &YEI_PBEAT, &YEI_PJ8, &YEI_PDX7, &YEI_POBX};
+    uint32_t i;
+    for (i = 0; i < NELEM(P); i++)
+        if (P[i]->engi == engi && engi != YEI_NOENG)
+            return P[i];
+    return 0;
+}
+/* the panel of the selected track (0: not a Yei synth) */
+static const yei_panel_t *jr_pn(void)
+{
+#ifdef JR_HOST
+    if (jr_force)
+        return jr_force;
+#endif
+    return yei_panel_for((uint8_t)eng_idx(TSEL->eng_req));
+}
+static int jr_track(void) { return jr_pn() != 0; }
+static void jr_fx_page(void) { jr_page = 2; jr_pads = 0; jr_plv = 0; ui.force = 1; }   /* (Yei 0.4: FX, ui_input.c) */
+static int jr_active(void)
+{
+    return jr_track() && ui.home && !ui.menu && !ui.confirm && !ui.layer && !ui.ly && !name_on();
+}
+static int32_t jr_rtype(void)          /* JR_RTN's: the one set (model, size, damping), else the first of its model */
+{
+    int32_t r, first = -1;
+    for (r = 0; r < JR_NRT; r++) {
+        if (song.g[G_RTYPE] != JR_RTG[r])
+            continue;
+        if (first < 0)
+            first = r;
+        if (song.g[G_RSIZE] == JR_RSZ[r] && song.g[G_RDAMP] == JR_RDP[r])
+            return r;
+    }
+    return first < 0 ? 0 : first;
+}
+static int jr_pwm_lfo(const track_t *t) { return t->p[P_LD_SHP] != 0; }   /* (J-106) PWM in LFO mode */
+
+/* group g's presets: how many (U: its 32 slots; an engine not in the build: none) */
+static uint32_t yg_count(uint32_t g)
+{
+    const yei_group_t *G = &YEI_GROUPS[g % YEI_NGRP];
+    uint32_t n;
+    if (g >= YEI_NGRP)
+        return 0;
+    if (g == YEI_GU)
+        return JR_NUSER;
+    if (G->engi >= NENGINES)
+        return 0;
+    n = ENGINES[G->engi]->npresets;
+    n = n > G->first ? n - G->first : 0u;
+    if (G->count && n > G->count)
+        n = G->count;
+    return n < YEI_GSIZE ? n : YEI_GSIZE;
+}
+
+/* the patch the track plays: its preset number (yei_panel.h), YEI_NONE for a sound from elsewhere */
+static uint32_t jr_cur(const track_t *t)
+{
+    uint32_t g, e = eng_idx(t->eng_req);
+    if (t->user && t->user <= JR_NUSER)
+        return YEI_GU * YEI_GSIZE + t->user - 1u;
+    for (g = 0; g < YEI_NGRP; g++)
+        if (g != YEI_GU && YEI_GROUPS[g].engi == e && t->preset >= YEI_GROUPS[g].first && t->preset - YEI_GROUPS[g].first < yg_count(g))
+            return g * YEI_GSIZE + t->preset - YEI_GROUPS[g].first;
+    return YEI_NONE;
+}
+/* patch idx's name (b holds 17); 0: no such patch (an empty U slot, past a group's presets) */
+static int jr_name_of(uint32_t idx, char *b)
+{
+    uint32_t g = idx / YEI_GSIZE, l = idx % YEI_GSIZE;
+    if (idx < YEI_NPRESET && g != YEI_GU && l < yg_count(g)) {
+        str_cpy(b, ENGINES[YEI_GROUPS[g].engi]->presets[YEI_GROUPS[g].first + l].name, 17);
+        return 1;
+    }
+    if (idx < YEI_NPRESET && g == YEI_GU && jr_user_info(l, b))
+        return 1;
+    str_cpy(b, "-", 17);
+    return 0;
+}
+/* ---- Yei 0.3: the lists the player sees (no groups, no banks) ----
+ * Each synth's presets numbered 1..N in a row: J-106 its groups A B C D in that order (1..256), J-MINI M, J-PRO P,
+ * J-FISA O, J-C80 E; the user's sounds (U) their own list, USER 1..32 (an empty slot skipped by < / >). Underneath the
+ * preset numbers stay group * 64 + bank * 8 + n (the store's keys, the < / > order, the session): only what the
+ * player sees and steps through changed. (JR_LIST_G / JR_LIST_G1 below) */
+#define JR_NLIST 12u
+_Static_assert(NELEM(jr_last) == JR_NLIST, "one last-played preset a list");
+enum { JR_L106, JR_LMINI, JR_LPRO, JR_LFISA, JR_LC80, JR_LCZ1, JR_LB3, JR_LBEAT, JR_LJ8, JR_LDX7, JR_LOBX, JR_LUSER };   /* (JR_LUSER: J-FAV) */
+/* list l: the groups JR_LIST_G[l] .. JR_LIST_G1[l] - 1 (0.4: J-CZ1's Z and J-B3's H come after U in the numbers, before
+ * USER in the lists) */
+static const uint8_t JR_LIST_G[JR_NLIST] = {YEI_GA, YEI_GM, YEI_GP, YEI_GO, YEI_GE, YEI_GZ, YEI_GH, YEI_GR, YEI_GJ, YEI_GQ, YEI_GX, YEI_GU};
+static const uint8_t JR_LIST_G1[JR_NLIST] = {YEI_GM, YEI_GP, YEI_GO, YEI_GE, YEI_GU, YEI_GH, YEI_GR, YEI_GJ, YEI_GX, YEI_NGRP, YEI_GQ, YEI_GZ};   /* (J-BEAT's
+                                             * R .. the end: T, 0.5's J-TAPE, empty) */
+static const char *const JR_SYN_NAME[JR_NLIST] = {"J-106", "J-MINI", "J-PRO", "J-FISA", "J-C80", "J-CZ1", "J-B3", "J-BEAT",
+                                                  "J-8", "J-DX7", "J-OBX", "J-FAV"};
+static uint32_t jr_list_of(uint32_t idx)               /* the list preset number idx is in */
+{
+    uint32_t l, g = idx / YEI_GSIZE;
+    for (l = 0; l < JR_NLIST; l++)
+        if (g >= JR_LIST_G[l] && g < JR_LIST_G1[l])
+            return l;
+    return JR_LUSER;
+}
+static uint32_t jr_list_len(uint32_t l)                /* its presets (USER: its 32 slots, empty or not) */
+{
+    uint32_t g, n = 0;
+    for (g = JR_LIST_G[l % JR_NLIST]; g < JR_LIST_G1[l % JR_NLIST]; g++)
+        n += yg_count(g);
+    return n;
+}
+static uint32_t jr_lin(uint32_t idx)                   /* its number in its list, from 0 (J-106's C11: 128; 0.3.1: */
+{                                                       /* J-MINI's and J-PRO's INIT the 24th, yei_nat_pos) */
+    uint32_t g, n = yei_nat_pos(idx) % YEI_GSIZE;
+    for (g = JR_LIST_G[jr_list_of(idx)]; g < idx / YEI_GSIZE; g++)
+        n += yg_count(g);
+    return n;
+}
+static uint32_t jr_list_at(uint32_t l, uint32_t n)     /* the n-th (from 0) of list l, YEI_NONE past its last */
+{
+    uint32_t g;
+    for (g = JR_LIST_G[l % JR_NLIST]; g < JR_LIST_G1[l % JR_NLIST]; g++) {
+        if (n < yg_count(g))
+            return yei_nat_at(g * YEI_GSIZE + n);
+        n -= yg_count(g);
+    }
+    return YEI_NONE;
+}
+/* the list of what track t plays: its preset's; a sound from elsewhere: its engine's synth */
+static uint32_t jr_list_cur(const track_t *t)
+{
+    uint32_t g, cur = jr_cur(t), e = eng_idx(t->eng_req);
+    if (cur != YEI_NONE)
+        return jr_list_of(cur);
+    for (g = 0; g < YEI_NGRP; g++)
+        if (g != YEI_GU && YEI_GROUPS[g].engi == e && yg_count(g))
+            return jr_list_of(g * YEI_GSIZE);
+    return JR_L106;
+}
+/* the preset's number as the player sees it: "12" (its synth's list), "FAV 14" (J-FAV); "-" none (b holds 12) */
+static void jr_label(uint32_t idx, char *b)
+{
+    if (idx >= YEI_NPRESET) {
+        str_cpy(b, "-", 2);
+        return;
+    }
+    b[0] = 0;
+    if (jr_list_of(idx) == JR_LUSER)
+        str_cpy(b, "FAV ", 5);
+    fmt_int(b + str_len(b), (int32_t)jr_lin(idx) + 1);
+}
+/* "9-16": page pg (from 0) of a list of n */
+static void jr_range(char *b, uint32_t pg, uint32_t n)
+{
+    uint32_t a = pg * 8u + 1u, z = pg * 8u + 8u;
+    fmt_int(b, (int32_t)a);
+    str_cpy(b + str_len(b), "-", 2);
+    fmt_int(b + str_len(b), (int32_t)(z < n ? z : n));
+}
+
+/* the knob j of the page shown (0: an empty one) */
+static const yei_knob_t *jr_knob(uint32_t j)
+{
+    const yei_panel_t *pn = jr_pn();
+    const yei_knob_t *k;
+    if (!pn || j >= 8u)
+        return 0;
+    k = &pn->pg[jr_page % 3u].k[j];
+    return k->lab && k->lab[0] ? k : 0;
+}
+static uint32_t jr_npage(const yei_panel_t *pn)
+{
+    uint32_t n = 0;
+    while (n < 3u && pn->pg[n].name)
+        n++;
+    return n ? n : 1u;
+}
+
+/* a value as the Juno's panel reads: v in [lo, hi] as 0.0 .. 10.0 (b holds 8) */
+static void jr_fmt10(char *b, int32_t v, int32_t lo, int32_t hi)
+{
+    int32_t t = hi > lo ? ((clamp(v, lo, hi) - lo) * 200 / (hi - lo) + 1) / 2 : 0;   /* tenths, rounded */
+    fmt_int(b, t / 10);
+    b += str_len(b);
+    *b++ = '.';
+    *b++ = (char)('0' + t % 10);
+    *b = 0;
+}
+/* .. a signed one: -10.0 .. +10.0, 0 at 0 */
+static void jr_fmt10s(char *b, int32_t v, int32_t lo, int32_t hi)
+{
+    if (v > 0 && hi > 0)
+        *b++ = '+', jr_fmt10(b, v, 0, hi);
+    else if (v < 0 && lo < 0)
+        *b++ = '-', jr_fmt10(b, -v, 0, -lo);
+    else
+        str_cpy(b, "0.0", 4);
+}
+/* the fader moved and its value: the envelope view (jr_draw) shows them */
+static void jr_say10(const char *name, int32_t v, int32_t lo, int32_t hi)
+{
+    jr_fmt10(jr_val, v, lo, hi);
+    str_cpy(jr_name, name, sizeof jr_name);
+}
+
+static void jr_put(track_t *t, uint32_t id, int32_t v)
+{
+    if (t->p[id] == v)
+        return;
+    t->p[id] = (int16_t)v;
+    (void)motion_capture(t, id, (int16_t)v);
+    jr_dirty = 1;
+    jr_dirty_of = (uint16_t)jr_cur(t);
+    ui.force = 1;
+}
+/* (the panels' pads: yei_panels_*.c) a track parameter set, the patch marked changed */
+static void yei_put(track_t *t, uint32_t id, int32_t v) { jr_put(t, id, v); }
+/* (the panels' momentary SEQ / SEQ PLAY functions) a value held for a moment: not an edit of the patch (no asterisk,
+ * nothing recorded), the value before back on the release */
+static void yei_put_moment(track_t *t, uint32_t id, int32_t v)
+{
+    if (id < P_COUNT && t->p[id] != v) {
+        t->p[id] = (int16_t)v;
+        ui.force = 1;
+    }
+}
+static void jr_seq_cancel_all(void);   /* (below: SEQ / SEQ PLAY held let go first, before a load or a save) */
+
+/* the knobs' acceleration, the Jr-106's own (the SMK-37's knobs: ~23 detents a turn). By the time a detent takes
+ * (smoothed over the last few): a click at a time (160 ms or more) moves one step, the finest; faster, the steps per
+ * detent grow evenly up to 8 at 40 ms: a turn in ~1.8 s (80 ms a detent, x 5.7) covers a 0..127 value, 1.5 s a bit
+ * more, 2.5 s about 60 %. Scaled to the value's range (the same turn covers ENV's 0..64 and VOLUME's 0..1023), the
+ * fractions kept (no rounding lost on a slow turn); a pause (400 ms) or a reversal starts over at one step */
+#define JR_KNEW 400u
+static uint32_t jr_kms[8];             /* the ms of each knob's last detent */
+static uint16_t jr_kper[8];            /* its ms a detent (smoothed; JR_KNEW: a new turn) */
+static int32_t jr_kfrac[8];            /* the step's fraction carried over (Q8) */
+static int32_t jr_kaccel(uint32_t j, int32_t s, int32_t range)
+{
+    uint32_t now = fm1_ms, a = (uint32_t)(s < 0 ? -s : s), per;
+    int32_t m8, q, n;
+    j &= 7u;
+    if (!s)
+        return 0;
+    per = jr_kms[j] && now - jr_kms[j] < JR_KNEW ? (now - jr_kms[j]) / a : JR_KNEW;
+    if (per >= JR_KNEW || (jr_kfrac[j] > 0 && s < 0) || (jr_kfrac[j] < 0 && s > 0)) {
+        jr_kper[j] = JR_KNEW;                            /* a new turn, or turned back */
+        jr_kfrac[j] = 0;
+    } else
+        jr_kper[j] = (uint16_t)(jr_kper[j] >= JR_KNEW ? per : (jr_kper[j] + 3u * per) / 4u);
+    jr_kms[j] = now;
+    per = jr_kper[j];
+    m8 = per >= 160u ? 256 : per <= 40u ? 2048 : 256 + (int32_t)(160u - per) * 1792 / 120;   /* Q8: x1 .. x8 */
+    q = s * m8 * range / 127 + jr_kfrac[j];
+    n = q / 256;                                        /* (towards 0: the fraction keeps the sign of the turn) */
+    jr_kfrac[j] = q - n * 256;
+    if (!n && per >= 160u)
+        n = s > 0 ? 1 : -1;                             /* (a click at a time always moves) */
+    return n;
+}
+
+/* the knobs' values glide: a jump of several steps (a fast turn) reaches its target at JR_GLR steps a ms (~25 ms for
+ * 6), so FREQ and the rest sweep instead of stepping. The target is what the screen shows and what the next turn
+ * starts from; another patch drops what is left (jr_cur) */
+#define JR_GLR 77                      /* Q8 steps a ms: 0.3 */
+static struct { uint8_t on, id; int16_t to; } jr_gl[4];
+static uint16_t jr_gl_of = 0xFFFF;
+static uint32_t jr_gl_ms;
+static int32_t jr_gl_acc;
+#ifdef YEI_HOST_LOOP                   /* (targets/vibe: a SEQ switch on, the screen says the preset's own value: what SAVE keeps) */
+static uint8_t jr_own;
+static int ypn_own(const track_t *t, uint32_t id, int32_t *v);
+#endif
+static int32_t jr_target(const track_t *t, uint32_t id)
+{
+    uint32_t k;
+#ifdef YEI_HOST_LOOP
+    int32_t own;
+    if (jr_own && ypn_own(t, id, &own))
+        return own;
+#endif
+    for (k = 0; k < 4u; k++)
+        if (jr_gl[k].on && jr_gl[k].id == id && jr_gl_of == jr_cur(t))
+            return jr_gl[k].to;
+    return t->p[id];
+}
+static void jr_glide_flush(track_t *t)                  /* every value at its target now (WRITE: as the screen says) */
+{
+    uint32_t k;
+    for (k = 0; k < 4u; k++)
+        if (jr_gl[k].on) {
+            if (jr_gl_of == jr_cur(t))
+                jr_put(t, jr_gl[k].id, jr_gl[k].to);
+            jr_gl[k].on = 0;
+        }
+}
+static void jr_glide(track_t *t, uint32_t id, int32_t v)
+{
+    uint32_t k, f = 4u;
+    if (jr_gl_of != jr_cur(t)) {
+        for (k = 0; k < 4u; k++)
+            jr_gl[k].on = 0;
+        jr_gl_of = (uint16_t)jr_cur(t);
+    }
+    for (k = 0; k < 4u; k++) {
+        if (jr_gl[k].on && jr_gl[k].id == id)
+            break;
+        if (!jr_gl[k].on && f == 4u)
+            f = k;
+    }
+    if (k == 4u) {
+        if (f == 4u) {                                  /* (four at once: the first one lands now) */
+            jr_put(t, jr_gl[0].id, jr_gl[0].to);
+            f = 0;
+        }
+        k = f;
+    }
+    if (!jr_gl[0].on && !jr_gl[1].on && !jr_gl[2].on && !jr_gl[3].on)
+        jr_gl_ms = fm1_ms, jr_gl_acc = 0;
+    jr_gl[k].on = 1;
+    jr_gl[k].id = (uint8_t)id;
+    jr_gl[k].to = (int16_t)v;
+    jr_dirty = 1;
+    jr_dirty_of = (uint16_t)jr_cur(t);
+}
+static void jr_glide_run(void)                          /* every pass of jr_poll */
+{
+    track_t *t = TSEL;
+    uint32_t k, now = fm1_ms;
+    int32_t n;
+    if (!(jr_gl[0].on | jr_gl[1].on | jr_gl[2].on | jr_gl[3].on))
+        return;
+    if (jr_gl_of != jr_cur(t)) {                        /* another patch: nothing left to glide */
+        for (k = 0; k < 4u; k++)
+            jr_gl[k].on = 0;
+        return;
+    }
+    jr_gl_acc = clamp(jr_gl_acc + (int32_t)(now - jr_gl_ms) * JR_GLR, 0, 8 << 8);
+    jr_gl_ms = now;
+    n = jr_gl_acc >> 8;
+    if (!n)
+        return;
+    jr_gl_acc &= 255;
+    for (k = 0; k < 4u; k++)
+        if (jr_gl[k].on) {
+            int32_t c = t->p[jr_gl[k].id], st = clamp(jr_gl[k].to - c, -n, n);
+            jr_put(t, jr_gl[k].id, c + st);
+            if (c + st == jr_gl[k].to)
+                jr_gl[k].on = 0;
+        }
+}
+
+/* the range a knob turns a track parameter through: show 2 (signed) the whole; else from 0 (a depth, signed
+ * underneath, one way only) */
+static int32_t jr_lo(const param_desc_t *d, uint32_t show) { return show >= 2u || d->min > 0 ? d->min : 0; }
+
+/* a track parameter: s detents (accelerated, knob j); a continuous one glides there */
+static void jr_step(track_t *t, uint32_t id, int32_t s, uint32_t j, uint32_t show)
+{
+    const param_desc_t *d = track_desc(t, id);
+    int32_t lo = jr_lo(d, show);
+    int32_t v = clamp(jr_target(t, id) + (d->fmt == F_ENUM ? s : jr_kaccel(j, s, d->max - lo)), lo, d->max);
+    if (d->fmt == F_ENUM) {
+        while (enum_orig(d, v) != v && v + (s > 0 ? 1 : -1) >= lo && v + (s > 0 ? 1 : -1) <= d->max)
+            v += s > 0 ? 1 : -1;                        /* (0.5: a retired alias stepped over: J-BEAT's KIT 1..3) */
+        if (enum_orig(d, v) != v)
+            return;
+        jr_put(t, id, v);
+    }
+    else
+        jr_glide(t, id, v);
+}
+/* a global parameter (the delay's settings): the same, on song.g */
+static void jr_gstep(uint32_t id, int32_t s, uint32_t j)
+{
+    const param_desc_t *d = &GP[id];
+    song.g[id] = (int16_t)clamp(song.g[id] + (d->fmt == F_ENUM ? s : jr_kaccel(j, s, d->max - d->min)), d->min, d->max);
+}
+
+static void jr_turn(uint32_t j, int32_t s)
+{
+    track_t *t = TSEL;
+    const yei_knob_t *k = jr_knob(j);
+    if (!k)
+        return;                                         /* (an empty knob) */
+    jr_hot = (uint8_t)j;
+    jr_view_t = 0;                                      /* (the bars again, at once) */
+    if (k->param < P_COUNT)
+        ml_knob(t, k->param);                           /* (MIDI LEARN: the knob's parameter picked) */
+    switch (k->param) {
+    case YEI_K_ENV: {                                   /* ENV: the amount; its sign is the ENV +/- pad */
+        int32_t e = jr_target(t, P_ED_FLT), neg = e < 0, m = neg ? -e : e;
+        m = clamp(m + jr_kaccel(j, s, 64), 0, neg ? 64 : 63);
+        jr_glide(t, P_ED_FLT, neg ? -m : m);
+        return;
+    }
+    case YEI_K_VOLUME:                                  /* VOLUME: the overall level (smk_input.h smk_master) */
+        smk_master = clamp(smk_master + jr_kaccel(j, s, 1023), 0, 1023);
+        return;
+    case YEI_K_REVTYPE: {                               /* REV TYPE: ROOM HALL SPRING, size and damping fixed */
+        int32_t r = clamp(jr_rtype() + (s > 0 ? 1 : -1), 0, JR_NRT - 1);
+        song.g[G_RTYPE] = JR_RTG[r];
+        song.g[G_RSIZE] = JR_RSZ[r];
+        song.g[G_RDAMP] = JR_RDP[r];
+        return;
+    }
+    case YEI_K_DLYTYPE: jr_gstep(G_JDTYPE, s > 0 ? 1 : -1, j); return;
+    case YEI_K_DLYTIME: jr_gstep(G_JDTIME, s, j); return;
+    case YEI_K_TUNE:                                    /* TUNE: global, in cents */
+        song.g[G_TUNE] = (int16_t)clamp(song.g[G_TUNE] + s, GP[G_TUNE].min, GP[G_TUNE].max);
+        return;
+    case YEI_K_PWM:                                     /* PWM: the width (MAN) or the LFO depth (LFO) */
+        jr_step(t, jr_pwm_lfo(t) ? P_LD_SHP : P_E1, s, j, 0);
+        return;
+    case YEI_K_W2: {                                    /* J-MINI OSC 2 WAVE: the wave alone, its interval kept */
+        int32_t w = t->p[P_E1];
+        jr_put(t, P_E1, (w & ~3) | clamp((w & 3) + s, 0, 3));
+        return;
+    }
+    default:
+        if (k->param < P_COUNT)
+            jr_step(t, k->param, s, j, k->show);
+        return;
+    }
+}
+
+/* knob j of the page shown: its name and value as the screen says them (n holds 16, v 24); -> 0..100, its bar */
+static int32_t jr_kshow(uint32_t j, char *n, char *v)
+{
+    const track_t *t = TSEL;
+    const yei_knob_t *k = jr_knob(j);
+    const param_desc_t *d;
+    const char *unit;
+    uint32_t id;
+    int32_t x, lo;
+    n[0] = v[0] = 0;
+    if (!k)
+        return 0;
+    str_cpy(n, k->name ? k->name : k->lab, 16);
+    switch (k->param) {
+    case YEI_K_ENV:
+        x = jr_target(t, P_ED_FLT);
+        if (x < 0)
+            str_cpy(n + str_len(n), " -", 16 - str_len(n));
+        {
+            int32_t mx = x < 0 ? 64 : 63;               /* (the full travel either way reads 10.0: + 63, - 64) */
+            x = x < 0 ? -x : x;
+            jr_fmt10(v, x, 0, mx);
+            return clamp(x, 0, mx) * 100 / mx;
+        }
+    case YEI_K_VOLUME:
+        jr_fmt10(v, smk_master, 0, 1023);
+        return clamp(smk_master, 0, 1023) * 100 / 1023;
+    case YEI_K_REVTYPE:
+        str_cpy(v, JR_RTN[jr_rtype()], 24);
+        return jr_rtype() * 100 / (JR_NRT - 1);
+    case YEI_K_DLYTYPE: case YEI_K_DLYTIME: case YEI_K_TUNE:
+        id = k->param == YEI_K_DLYTYPE ? G_JDTYPE : k->param == YEI_K_DLYTIME ? G_JDTIME : G_TUNE;
+        d = &GP[id];
+        x = clamp(song.g[id], d->min, d->max);
+        if (d->fmt == F_ENUM && d->names) {
+            str_cpy(v, d->names[x], 24);                /* (the whole name: PING-PONG, not PING-) */
+        } else if (d->fmt == F_ENUM || id == G_TUNE) {
+            param_format(d, x, v, &unit);
+            str_cpy(v + str_len(v), unit, 24 - str_len(v));
+        } else
+            jr_fmt10(v, x, d->min, d->max);
+        return d->max > d->min ? (x - d->min) * 100 / (d->max - d->min) : 0;
+    case YEI_K_W2:                                      /* (WAV2's first four names: the waves alone) */
+        x = t->p[P_E1] & 3;
+        param_format(track_desc(t, P_E1), x, v, &unit);
+        return x * 100 / 3;
+    case YEI_K_PWM:
+        if (jr_pwm_lfo(t))
+            str_cpy(n + str_len(n), " LFO", 16 - str_len(n));
+        id = jr_pwm_lfo(t) ? P_LD_SHP : P_E1;
+        d = track_desc(t, id);
+        lo = jr_lo(d, 0);
+        break;
+    default:
+        if (k->param >= P_COUNT)
+            return 0;
+        id = k->param;
+        d = track_desc(t, id);
+        lo = jr_lo(d, k->show);
+        break;
+    }
+    x = clamp(jr_target(t, id), lo, d->max);
+    if (d->fmt == F_ENUM || k->show == 1u || k->show == 3u) {   /* the engine's names (3: signed, e.g. -7 ST) */
+        param_format(d, x, v, &unit);
+        str_cpy(v + str_len(v), unit, 24 - str_len(v));
+    } else if (k->show == 2u)
+        jr_fmt10s(v, x, lo, d->max);
+    else
+        jr_fmt10(v, x, lo, d->max);
+    if (k->show >= 2u && lo < 0 && d->max > 0)          /* signed: 50 at 0 */
+        return x >= 0 ? 50 + x * 50 / d->max : 50 - x * 50 / lo;
+    return d->max > lo ? (x - lo) * 100 / (d->max - lo) : 0;
+}
+
+/* the 8 knobs: K1 (the HAL's virtual MASTER pot, free while the Jr-106 is active) and K2..K8 by their roles */
+static void jr_knobs(void)
+{
+    static const uint8_t ROLE[8] = {EN_SELECT, EN_SELECT, EN_ALGO, EN_PRESET, EN_K1, EN_K2, EN_K3, EN_K4};
+    uint32_t j;
+    for (j = 0; j < 8u; j++) {
+        int32_t s = j ? panel_enc(ROLE[j]) : fm1_enc_take(SMK_ENC_MASTER);
+        if (!s)
+            continue;
+        if (jr_write)                                   /* (0.4, QA UI-06: WRITE saved what a knob changed unseen: */
+            continue;                                   /* the knobs wait; in PATCH a knob leaves the list for the */
+        if (jr_patch) {                                 /* bars, so what it does shows) */
+            jr_patch = 0;
+            ui.force = 1;
+        }
+        jr_turn(j, s);                                  /* (jr_kaccel: the Jr-106's own acceleration) */
+    }
+}
+
+/* the first knob of the page that is not empty */
+static uint8_t jr_first_knob(void)
+{
+    uint32_t j;
+    for (j = 0; j < 8u && !jr_knob(j); j++)
+        ;
+    return (uint8_t)(j & 7u);
+}
+/* KNOB BANK: 1 -> 2 -> FX -> PADS -> 1. The PADS page keeps the page before it and its knob (the knobs edit
+ * it) */
+static void jr_page_next(void)
+{
+    const yei_panel_t *pn = jr_pn();
+    if (jr_plv) {                                       /* (0.5, JJ) PARA's list stays: KNOB BANK picks the page the knobs
+                                                         * edit, highlighted in it, 1 -> 2 -> FX -> 1 (no PADS); PARA,
+                                                         * PATCH or SYNTH close it */
+        jr_page = (uint8_t)((jr_page + 1u) % jr_npage(pn));
+        jr_hot = jr_first_knob();
+        ui_say("KNOBS: ", pn->pg[jr_page].name);
+        ui.force = 1;
+        return;
+    }
+    if (!jr_pads && jr_page + 1u >= jr_npage(pn)) {
+        jr_pads = 1;
+        jr_plv = 0;
+        ui_message("KNOBS: PADS");
+        return;
+    }
+    jr_page = (uint8_t)(jr_pads ? 0u : jr_page + 1u);
+    jr_pads = 0;
+    jr_plv = 0;                                         /* (the list: KNOB BANK leaves it) */
+    jr_hot = jr_first_knob();
+    ui_say("KNOBS: ", pn->pg[jr_page].name);
+}
+
+/* preset idx into the selected track: the user's version when there is one (yei_store_load), else the factory one;
+ * a preset of another synth switches the track's engine first (as Felucca's PRESETS: set_engine_of) */
+static void jr_apply(uint32_t idx)
+{
+    track_t *t = TSEL;
+    const yei_group_t *G = &YEI_GROUPS[idx / YEI_GSIZE];
+    uint32_t pi = G->first + idx % YEI_GSIZE;
+    preset_t p;
+    char n[16];
+    if (eng_idx(t->eng_req) != G->engi)
+        set_engine_of(t, G->engi);
+    (void)p;
+    (void)n;
+    apply_preset_to(t, pi);                             /* the factory sound, then its user's version over it (all of */
+    if ((idx / YEI_GSIZE >= YEI_GM && idx / YEI_GSIZE < YEI_GR && idx / YEI_GSIZE != YEI_GU) || idx / YEI_GSIZE == YEI_GX)   /* (0.3.1, JJ) J-MINI J-PRO */
+        t->p[P_REV] = t->p[P_DLY] = t->p[P_DIST] = 0;   /* J-FISA J-C80 (0.5: J-CZ1 J-B3 too): the originals had no reverb,
+                                                         * delay or drive, the sends at 0; (0.5 QA JA-01) J-BEAT keeps its
+                                                         * presets' own */
+    if (yei_store_edited((uint16_t)idx))                /* its parameters, yei_store_apply) */
+        (void)yei_store_apply((uint16_t)idx);
+}
+
+/* (0.3.1, JJ) BT SAVE: the first tap asks, the second within 3 s saves (jr_save_here) */
+#define JR_SAVE_MS 3000u
+static uint32_t jr_save_ms;            /* the first tap's time */
+static uint16_t jr_save_of;            /* .. and the preset it was for, + 1 (0: none armed) */
+
+/* load patch idx: a factory one, or a U slot that holds a Yei synth's sound (an empty one says so) */
+static uint16_t jr_arm_key_v;          /* (QA YEI-L-02 / L-04) the second tap armed: the pad, PATCH or not, its list and page; 0 none */
+static void jr_arm_key_clear(void) { jr_arm_key_v = 0; }
+static int jr_load_q(uint32_t idx, int quiet)
+{
+    char l[24], n[17];
+    track_t *t = TSEL;
+    jr_label(idx, l);
+    if (idx >= YEI_NPRESET || !jr_name_of(idx, n)) {
+        if (!quiet)
+            ui_say(l, idx >= YEI_NPRESET ? " -" : " EMPTY");
+        return 0;
+    }
+    snd_hold(t);                                        /* (voice.c: several loads in a row below, one sound) */
+    jr_seq_cancel_all();                                /* (a SEQ function held: back first, on the patch it was for) */
+    {
+        uint32_t k;
+        for (k = 0; k < 4u; k++)                        /* (the knobs' glides: not into the patch loaded) */
+            jr_gl[k].on = 0;
+    }
+    ypn_drop();                                         /* (0.5: the SEQ switches off with the old preset) */
+    jr_load_gen++;                                      /* (the faders pick the values up again, also from the same */
+    if (idx / YEI_GSIZE != YEI_GU)                      /* number: BACK TO FACTORY, PATCH, RESTORE ALL) */
+        jr_apply(idx);
+    else if (up_load(idx % YEI_GSIZE) == 0)
+        TSEL->user = (uint8_t)(idx % YEI_GSIZE + 1u);
+    snd_free(t);
+    jr_dirty = 0;
+    jr_arm_key_clear();                                 /* (QA YEI-L-02: an armed second tap ends with any load) */
+    jr_save_of = 0;                                     /* (0.3.1) and an armed SAVE */
+    jr_write = 0;                                       /* (QA 0.3: a load, a PC too, ends WRITE: it would save the
+                                                         * sound loaded) */
+    jr_plist = (uint8_t)jr_list_of(idx);                /* (PATCH opens on it: its list, its page) */
+    jr_ppage = (uint8_t)(jr_lin(idx) / 8u);
+    jr_last[jr_plist] = (uint16_t)(idx + 1u);
+    ui.force = 1;
+    if (!quiet) {
+        str_cpy(l + str_len(l), " ", 2);
+        ui_say(l, n);
+    }
+    return 1;
+}
+static int jr_load(uint32_t idx) { return jr_load_q(idx, 0); }
+
+/* (ui.c midi_pc_poll) a parameter of track t changed outside the panel (a MIDI CC): the patch marked changed as jr_put does (the asterisk), when t is the track the panel shows */
+static void jr_mark_edit(const track_t *t)
+{
+    if (t != TSEL || !jr_track())
+        return;
+    jr_dirty = 1;
+    jr_dirty_of = (uint16_t)jr_cur(t);
+    ui.force = 1;
+}
+/* (ui.c midi_pc_load) MIDI Program Change n on a Yei synth's selected track (Yei 0.3): the n-th preset (from 0: PC 0
+ * loads 1) of the list being played (J-106: 1..256, J-MINI 1..24 ..; USER: its n-th slot), as the panel's PATCH loads
+ * it (jr_load: the user's version when there is one). A program past the list's last, or an empty USER slot, is
+ * ignored. 0: not the panel's (Felucca's own load) */
+static int jr_midi_pc(track_t *t, uint32_t n)
+{
+    uint32_t idx;
+    char b[17];
+    if (t != TSEL || !jr_track())
+        return 0;
+    if (n > 127u && jr_list_len(jr_list_cur(t)) <= 128u)   /* (QA YEI-D-03) Bank Select on a list of 24 / 32: */
+        n &= 127u;                                      /* not used, the PC loads */
+    idx = jr_list_at(jr_list_cur(t), n);
+    if (idx != YEI_NONE && jr_name_of(idx, b))
+        (void)jr_load(idx);
+    return 1;
+}
+
+/* < / > (and K4 on Felucca's pages), Yei 0.3: the preset before / after within the list being played (round inside
+ * it), in the order yei_order_at gives (the web editor's, kept to that list), those that hold one */
+static void jr_patch_step(int32_t d)
+{
+    uint32_t n = yei_order_count(), cur = jr_cur(TSEL), l = jr_list_cur(TSEL), pos, k, idx = YEI_NONE;
+    char b[17];
+    if (!n)
+        return;
+    for (pos = 0; pos < n && yei_order_at((uint16_t)pos) != cur; pos++)
+        ;
+    if (pos == n)                                       /* (not in the order: from its start, or its end) */
+        pos = d > 0 ? n - 1u : 0u;
+    for (k = 0; k < n; k++) {
+        pos = (pos + (d > 0 ? 1u : n - 1u)) % n;
+        idx = yei_order_at((uint16_t)pos);
+        if (idx < YEI_NPRESET && jr_list_of(idx) == l && jr_name_of(idx, b))
+            break;
+    }
+    if (k < n && idx != cur)                            /* (the list's only one: nothing to step to) */
+        jr_load(idx);
+}
+
+/* SEQ PLAY / SEQ REC (0.6) and < / > held (JR_LR_HOLD): the previous / next list, J-106 J-MINI J-PRO J-FISA J-C80 J-CZ1 J-B3 J-BEAT J-FAV
+ * (round; USER skipped while it holds nothing, a synth missing from the build too). It loads the list's preset played
+ * last (jr_last, RAM: from power-on), else its first in the < / > order (yei_store.c: the user's order; 1 as shipped),
+ * the list's name shown. jr_synth_of: the list (0..5) being played */
+#define JR_LR_HOLD 600u
+#if BOARD_SMK37
+#define JR_BTN_L SMK_BTN_LEFT
+#define JR_BTN_R SMK_BTN_RIGHT
+#else
+#define JR_BTN_L 2u                                     /* (the host tests: the SMK's bits) */
+#define JR_BTN_R 3u
+#endif
+static uint32_t jr_synth_of(const track_t *t) { return jr_list_cur(t); }
+/* the first preset of list s in the < / > order (YEI_NONE: none of it holds one) */
+static uint32_t jr_synth_first(uint32_t s)
+{
+    uint32_t n = yei_order_count(), pos, idx;
+    char b[17];
+    for (pos = 0; pos < n; pos++) {
+        idx = yei_order_at((uint16_t)pos);
+        if (idx < YEI_NPRESET && jr_list_of(idx) == s && jr_name_of(idx, b))
+            return idx;
+    }
+    for (pos = 0; pos < jr_list_len(s); pos++)          /* (an order without it: its first that holds one) */
+        if (jr_name_of(idx = jr_list_at(s, pos), b))
+            return idx;
+    return YEI_NONE;
+}
+/* what list s opens on: its preset played last (still there), else its first */
+static uint32_t jr_synth_entry(uint32_t s)
+{
+    uint32_t idx = jr_last[s % JR_NLIST] ? jr_last[s % JR_NLIST] - 1u : YEI_NONE;
+    char b[17];
+    if (idx < YEI_NPRESET && jr_list_of(idx) == s && jr_name_of(idx, b))
+        return idx;
+    return jr_synth_first(s);
+}
+/* the list after (d 1) / before (d -1) list s that has a preset (s itself if none has); (0.6, JJ) J-FAV empty too:
+ * a stop that only says how to fill it (jr_synth_jump) */
+static uint32_t jr_synth_step(uint32_t s, int32_t d)
+{
+    uint32_t k, t = s % JR_NLIST;
+    for (k = 0; k < JR_NLIST; k++) {
+        t = (t + (d > 0 ? 1u : JR_NLIST - 1u)) % JR_NLIST;
+        if (t == JR_LUSER || jr_synth_first(t) != YEI_NONE)
+            return t;
+    }
+    return s;
+}
+static uint32_t jr_fav_stop;           /* (0.6) 1 + jr_load_gen: jr_synth_jump stopped on an empty J-FAV (the sound unchanged); the
+                                        * next step goes on from J-FAV while no other load came in between */
+static void jr_synth_jump(int32_t d)
+{
+    uint32_t s0 = jr_synth_of(TSEL), cur = jr_cur(TSEL), s, idx;
+    if (jr_fav_stop == jr_load_gen + 1u)
+        s0 = JR_LUSER;
+    jr_fav_stop = 0;
+    if (cur != YEI_NONE)                                /* (where it was: the list opens there again) */
+        jr_last[jr_list_of(cur)] = (uint16_t)(cur + 1u);
+    s = jr_synth_step(s0, d);
+    idx = jr_synth_entry(s);
+    if (s == JR_LUSER && idx == YEI_NONE && s != s0) {  /* (JJ never found the favourites: an empty J-FAV shows) */
+        jr_fav_stop = jr_load_gen + 1u;
+        ui_message("J-FAV EMPTY: HOLD BT");
+        return;
+    }
+    if (s == s0 || idx == YEI_NONE || !jr_load_q(idx, 1))
+        return;
+    ui_message(JR_SYN_NAME[s]);
+}
+/* (0.6, Jim) SEQ PLAY + SEQ REC together: straight to J-FAV (its sound played last, else its first), from any synth */
+static void jr_fav_jump(void)
+{
+    uint32_t cur = jr_cur(TSEL), idx;
+    jr_fav_stop = 0;
+    if (cur != YEI_NONE && jr_list_of(cur) == JR_LUSER) {
+        ui_message(JR_SYN_NAME[JR_LUSER]);
+        return;
+    }
+    if (cur != YEI_NONE)
+        jr_last[jr_list_of(cur)] = (uint16_t)(cur + 1u);
+    idx = jr_synth_entry(JR_LUSER);
+    if (idx == YEI_NONE) {
+        jr_fav_stop = jr_load_gen + 1u;
+        ui_message("J-FAV EMPTY: HOLD BT");
+        return;
+    }
+    if (jr_load_q(idx, 1))
+        ui_message(JR_SYN_NAME[JR_LUSER]);
+}
+
+/* WRITE: the sound as it is now into U slot k, named as the patch it came from */
+/* (QA YEI-A-11) a save, BACK TO FACTORY or RESTORE ALL while the transport runs (started by the editor, a DAW's MIDI
+ * Start or its clock): there is no sequencer to stop on this keyboard, so it is stopped here first, as the editor's
+ * own confirmed save does (the flash erase would silence the audio) */
+static void jr_stop_first(void)
+{
+    uint32_t t0 = fm1_ms;
+    if (!transport_busy())
+        return;
+    transport_req = 2;
+#ifndef JR_HOST
+    while ((song.playing || chain_busy()) && fm1_ms - t0 < 100u)
+        fm1_wdt_feed();
+#else
+    (void)t0;
+    seq_stop();                                         /* (the host tests: no audio ISR to take the request) */
+    transport_req = 0;
+#endif
+}
+
+static void jr_store(uint32_t k, const char *done)
+{
+    jr_stop_first();                                    /* (QA YEI-A-11) */
+    track_t *t = TSEL;
+    char n[17], l[12];
+    int rc;
+    jr_seq_cancel_all();                                /* (a SEQ function held: the patch's own value is written) */
+    jr_glide_flush(t);                                  /* (the values as the screen shows them) */
+    jr_name_of(jr_cur(t), n);
+    n[12] = 0;                                          /* (a user slot's name: 12 characters) */
+    ypn_swap(1);                                        /* (QA UI5-01: a SEQ switch on: the preset's own value written) */
+    st_defer = 1;                                       /* (0.6: over a sound it is written once that is over) */
+    rc = up_store(k, n);
+    st_defer = 0;
+    jr_write = 0;
+    jr_label(YEI_GU * YEI_GSIZE + k, l);
+    if (rc == 0 || rc == 3 || rc == UP_LATER) {
+        t->user = (uint8_t)(k + 1u);
+        jr_caught_of = (uint16_t)jr_cur(t);             /* (the same sound, now a U slot: the faders stay on it) */
+        jr_caught_gen = jr_load_gen;
+        jr_dirty = 0;
+        jr_plist = JR_LUSER;
+        jr_ppage = (uint8_t)(k / 8u);
+        jr_last[JR_LUSER] = (uint16_t)(YEI_GU * YEI_GSIZE + k + 1u);
+        if (rc == UP_LATER)
+            sv_say(done ? "SAVE: WHEN QUIET" : "WRITE: WHEN QUIET", done ? done : "WRITTEN ", done ? "" : l);
+        else if (done)
+            ui_message(done);
+        else
+            ui_say("WRITTEN ", l);
+    } else {
+        ui_say("WRITE FAILED ", l);
+    }
+    ypn_swap(0);                                        /* (.. and the switch on again, on the USER slot now) */
+}
+
+/* BT tapped: SAVE in place, the user's version of the preset the track plays (a U preset: its slot again).
+ * (0.3.1, JJ) the first tap asks, a second within 3 s on the same preset saves */
+static void jr_save_here(void)
+{
+    jr_stop_first();                                    /* (QA YEI-A-11) */
+    track_t *t = TSEL;
+    uint32_t cur = jr_cur(t);
+    if (cur == YEI_NONE) {
+        ui_message("NOTHING TO SAVE");
+        return;
+    }
+    if (jr_save_of != cur + 1u || fm1_ms - jr_save_ms >= JR_SAVE_MS) {
+        jr_save_of = (uint16_t)(cur + 1u);
+        jr_save_ms = fm1_ms;
+        ui_message("SAVE? BT AGAIN");
+        return;
+    }
+    jr_save_of = 0;
+    if (cur / YEI_GSIZE == YEI_GU) {
+        jr_store(cur % YEI_GSIZE, "SAVED");
+        return;
+    }
+    jr_seq_cancel_all();                                /* (a SEQ function held: the patch's own value is saved) */
+    jr_glide_flush(t);
+    {
+        int rc;
+        ypn_swap(1);                                    /* (0.5: a SEQ switch on: the preset's own value saved) */
+        st_defer = 1;
+        rc = yei_store_save((uint16_t)cur);             /* 0 ok, YEI_LATER, < 0 YEI_E* */
+        st_defer = 0;
+        ypn_swap(0);
+        if (rc >= YEI_OK) {
+            jr_dirty = 0;
+            if (rc)
+                sv_say("SAVE: WHEN QUIET", "SAVED", "");
+            else
+                ui_message("SAVED");
+        } else {
+            ui_message(rc == YEI_EBUSY ? "SAVE: STOP FIRST" : rc == YEI_EFULL ? "SAVE: 128 EDITED: FULL"
+                                                                                  : "SAVE FAILED");
+        }
+    }
+    ui.force = 1;
+}
+
+/* BT held 2 s: WRITE (save as) on / off */
+static void jr_write_toggle(void)
+{
+    jr_write ^= 1u;
+    jr_wr_arm = 0;
+    jr_patch = 0;
+    if (jr_write) {
+        uint32_t c = jr_cur(TSEL);
+        jr_ppage = (uint8_t)(c != YEI_NONE && c / YEI_GSIZE == YEI_GU ? (c % YEI_GSIZE) / 8u : 0u);
+        ui_message("WRITE: FAV PAGE, NUMBER");
+    } else {
+        ui_message("WRITE CANCELLED");
+    }
+    ui.force = 1;
+}
+
+/* SEQ REC held 2 s: the preset back to factory (its user's version deleted) and loaded again as it came */
+static void jr_factory(void)
+{
+    jr_stop_first();                                    /* (QA YEI-A-11) */
+    uint32_t cur = jr_cur(TSEL);
+    if (cur == YEI_NONE || cur / YEI_GSIZE == YEI_GU) {
+        ui_message(cur == YEI_NONE ? "NO PRESET" : "FAV: NO FACTORY SOUND");
+        return;
+    }
+    int rc;
+    {
+        st_defer = 1;
+        rc = yei_store_reset((uint16_t)cur);           /* 0 ok (or nothing to delete), YEI_LATER, < 0 YEI_E*: kept as it was */
+        st_defer = 0;
+        if (rc < YEI_OK) {
+            ui_message(rc == YEI_EBUSY ? "RESET: STOP FIRST" : "FACTORY FAILED");
+            ui.force = 1;
+            return;
+        }
+    }
+    jr_load_q(cur, 1);
+    if (rc)
+        sv_say("FACTORY: WHEN QUIET", "BACK TO FACTORY", "");
+    else
+        ui_message("BACK TO FACTORY");
+}
+
+/* MENU > RESTORE ALL, after its dialog: every preset back to factory, the one playing loaded again as it came */
+static void jr_restore_all(void)
+{
+    jr_stop_first();                                    /* (QA YEI-A-11) */
+    uint32_t cur = jr_cur(TSEL);
+    int rc;
+    jr_seq_cancel_all();
+    st_defer = 1;
+    rc = yei_store_reset_all();
+    st_defer = 0;
+    if (rc < YEI_OK) {
+        ui_message(rc == YEI_EBUSY ? "RESTORE: STOP FIRST" : "RESTORE FAILED");
+        return;
+    }
+    if (cur != YEI_NONE && cur / YEI_GSIZE != YEI_GU)
+        jr_load_q(cur, 1);
+    if (rc)
+        sv_say("RESTORE: WHEN QUIET", "ALL PRESETS: FACTORY", "");
+    else
+        ui_message("ALL PRESETS: FACTORY");
+}
+
+/* (the panels' MANUAL pad) the ADSR where the faders stand, all four taken over */
+static void yei_manual(void)
+{
+    track_t *t = TSEL;
+    uint32_t i;
+    for (i = 0; i < 4u; i++)
+        jr_put(t, P_ATK + i, JR_FADER(i));
+    jr_caught = 0x0F;                                   /* (all four have it now) */
+    jr_caught_of = (uint16_t)jr_cur(t);
+    jr_caught_gen = jr_load_gen;
+}
+
+/* the pad the framework keeps on every synth, whatever the panel's table holds there (yei_panel.h): 16, TAP (0.4: TAP
+ * TEMPO; pad 3 up to 0.6). (0.6, JJ) Pads 1 (KNOBS before: KNOB BANK's alone now) and 3 are the synth's own; SYNTH, 16
+ * before, is SEQ PLAY / SEQ REC */
+/* (Yei 0.3, QA YEI-L-01) a pad that would load another preset (or the same again) over an unsaved edit (the asterisk):
+ * the first tap only warns, a second tap of the same pad within 2 s goes (an edit is never lost to a stray tap on the
+ * pad row; < > and Program Change load at once, as before). 1: go */
+static uint32_t jr_arm_t;
+static int jr_pad_go(uint32_t p)
+{
+    uint32_t cur = jr_cur(TSEL), key = (p + 1u) | (uint32_t)(jr_patch != 0) << 5 | (uint32_t)jr_ppage << 6 |
+                                (uint32_t)(jr_plist % JR_NLIST) << 11;   /* (QA L-04: the list too) */
+    if (!(jr_dirty && jr_dirty_of == cur)) {
+        jr_arm_key_v = 0;
+        return 1;
+    }
+    if (jr_arm_key_v == key && fm1_ms - jr_arm_t < 2000u) {
+        jr_arm_key_v = 0;
+        return 1;
+    }
+    jr_arm_key_v = (uint16_t)key;
+    jr_arm_t = fm1_ms;
+    ui_message("NOT SAVED: AGAIN TO GO");
+    return 0;
+}
+#define JR_MSG_MS 2500u                       /* (0.3.1, JJ: 1.5 s was short) */
+#define JR_PAD_TAP 15u                          /* (0.6: pad 16; pad 3 before) */
+/* TAP: from the third tap the tempo of the taps (the last 4; 2 s without one starts over), as LIVEnPERF's GLO TAP
+ * (ui_layer.c glo_tap); the arpeggio and the delay follow G_BPM. An external MIDI clock leads: said so. (0.6) now: when
+ * the finger came down (smk_input.h SMK_TAP_*), not when the screen's loop got to it: the tempo was off by its frames */
+static void jr_tap(uint32_t now)
+{
+    static uint32_t tap[4];
+    static uint8_t ntap;
+    uint32_t n = ntap, i;
+    char b[12];
+    if (song.g[G_CLOCK]) {
+        ui_message("TAP: CLK IS EXT");
+        return;
+    }
+    if (n && now - tap[n - 1u] > 2000u)
+        n = 0;
+    if (n == 4u) {
+        for (i = 0; i < 3u; i++)
+            tap[i] = tap[i + 1u];
+        n = 3;
+    }
+    tap[n++] = now;
+    ntap = (uint8_t)n;
+    if (n >= 3u && tap[n - 1u] != tap[0]) {
+        uint32_t d = tap[n - 1u] - tap[0];              /* (to the nearest BPM; it cut the fraction off: 119 for 120) */
+        song.g[G_BPM] = (int16_t)clamp((int32_t)((60000u * (n - 1u) + d / 2u) / d), GP[G_BPM].min, GP[G_BPM].max);
+        fmt_int(b, song.g[G_BPM]);
+        str_cpy(b + str_len(b), " BPM", 5);
+        ui_say("TAP ", b);
+    } else {
+        ui_message(n == 1u ? "TAP ." : "TAP . .");
+    }
+}
+static const yei_pad_t JR_PAD_FW = {"TAP", YEI_PAD_RED, "TAP"};
+static const yei_pad_t *jr_pad_def(const yei_panel_t *pn, uint32_t p)
+{
+    return p == JR_PAD_TAP ? &JR_PAD_FW : &pn->pad[p & 15u];
+}
+/* PATCH: "J-MINI 1-24", "J-106 65-128": the 64 its top row shows now (window w) */
+static void jr_say_window(uint32_t l, uint32_t w)
+{
+    char b[24];
+    uint32_t n = jr_list_len(l), a = w * 64u + 1u, z = w * 64u + 64u;
+    str_cpy(b, JR_SYN_NAME[l % JR_NLIST], sizeof b);
+    str_cpy(b + str_len(b), " ", 2);
+    fmt_int(b + str_len(b), (int32_t)a);
+    str_cpy(b + str_len(b), "-", 2);
+    fmt_int(b + str_len(b), (int32_t)(z < n ? z : n));
+    ui_message(b);
+}
+/* PATCH: OCT- (d -1) / OCT+ (1): the 64 before / after (J-106: 1-64 65-128 129-192 193-256), past a list's ends the
+ * list before / after (an empty one skipped): J-106 .. J-C80, USER, round. The same page of 8 when there is one */
+static void jr_patch_window(int32_t d)
+{
+    uint32_t l = jr_plist % JR_NLIST, w = jr_ppage / 8u, off = jr_ppage % 8u, k, np;
+    if (d > 0 && (w + 1u) * 64u < jr_list_len(l))
+        w++;
+    else if (d < 0 && w)
+        w--;
+    else {
+        for (k = 0; k < JR_NLIST; k++) {
+            l = (l + (d > 0 ? 1u : JR_NLIST - 1u)) % JR_NLIST;
+            if (jr_synth_first(l) != YEI_NONE)      /* (QA 0.3: USER while it holds nothing) */
+                break;
+        }
+        w = d > 0 ? 0u : (jr_list_len(l) + 63u) / 64u - 1u;
+    }
+    np = (jr_list_len(l) + 7u) / 8u;
+    jr_plist = (uint8_t)l;
+    jr_ppage = (uint8_t)(w * 8u + off < np ? w * 8u + off : w * 8u);
+    jr_say_window(l, w);
+}
+
+/* (0.6) the pads that are function buttons, one press = one action (smk_input.h smk__pad_fn): all but J-BEAT's drums */
+static uint16_t jr_pad_fns(void)
+{
+    return jr_pn() == &YEI_PBEAT && !jr_patch && !jr_write ? 0x8007u : 0xFFFFu;
+}
+static void jr_pad(uint32_t p)
+{
+    const yei_panel_t *pn = jr_pn();
+    char r[12];
+    if (jr_write) {                                     /* WRITE: top row USER's pages (1-8 .. 25-32), bottom row the
+                                                         * number */
+        if (p < 8u) {
+            if (p >= JR_NUSER / 8u) {
+                ui_message("J-FAV HAS 1-32");
+                return;
+            }
+            jr_ppage = (uint8_t)p;
+            jr_wr_arm = 0;
+            jr_range(r, p, JR_NUSER);
+            ui_say("WRITE TO FAV ", r);
+        } else {
+            uint32_t k = jr_ppage * 8u + (p - 8u), cur = jr_cur(TSEL);
+            char n[17], l[12];
+            if (k >= JR_NUSER)
+                return;
+            if (jr_user_info(k, n) && cur != YEI_GU * YEI_GSIZE + k && jr_wr_arm != k + 1u) {
+                jr_wr_arm = (uint8_t)(k + 1u);          /* an occupied slot (not the sound's own): the first tap asks */
+                jr_label(YEI_GU * YEI_GSIZE + k, l);
+                ui_say(l, " USED: TAP AGAIN");
+                str_cpy(ui.msg2, "TAP AGAIN TO REPLACE", sizeof ui.msg2);
+                ui.force = 1;
+                return;
+            }
+            jr_wr_arm = 0;
+            jr_store(k, 0);
+        }
+        return;
+    }
+    if (jr_patch) {                                     /* PATCH (Yei 0.3): the top row the pages of 8 of the 64 shown
+                                                         * (1-8 .. 57-64; OCT- / OCT+ the next 64, the next list), the
+                                                         * bottom row the 8 presets of the page */
+        uint32_t l = jr_plist % JR_NLIST, n = jr_list_len(l), w = jr_ppage / 8u;
+        if (p < 8u) {
+            uint32_t pg = w * 8u + p;
+            if (pg * 8u >= n) {                         /* (past the list's last) */
+                jr_say_window(l, w);
+                return;
+            }
+            jr_ppage = (uint8_t)pg;
+            str_cpy(r, JR_SYN_NAME[l], sizeof r);       /* "J-106 9-16" */
+            str_cpy(r + str_len(r), " ", 2);
+            ui_message(r);
+            jr_range(r, pg, n);
+            str_cpy(ui.msg + str_len(ui.msg), r, sizeof ui.msg - str_len(ui.msg));
+        } else {
+            uint32_t k = jr_ppage * 8u + (p - 8u);
+            if (k < n && jr_pad_go(p))
+                jr_load(jr_list_at(l, k));
+        }
+        return;
+    }
+    if (p == JR_PAD_TAP)                                /* (0.4, JJ) TAP TEMPO: the arpeggio's tempo from the taps (from */
+        jr_tap(fm1_ms);                                 /* the pad itself: jr_poll, with the time of each) */
+    else if (!pn->pad[p & 15u].name)                    /* a free pad: nothing */
+        return;
+    else if (pn->pad_press)
+        pn->pad_press((int)p);
+    ui.force = 1;
+}
+
+/* another patch (by any path), or the same one loaded again (BACK TO FACTORY, PATCH to it, RESTORE ALL): no fader
+ * has its ADSR yet */
+static void jr_catch_check(const track_t *t)
+{
+    uint32_t cur = jr_cur(t);
+    if (cur != jr_caught_of || jr_caught_gen != jr_load_gen) {
+        jr_caught = 0;
+        jr_caught_of = (uint16_t)cur;
+        jr_caught_gen = jr_load_gen;
+    }
+}
+
+/* fader i in the ENV bank (main.c smk_faders): it takes over the patch's value once it reaches it (crosses it, or
+ * stands within 2 of it), each fader on its own; until then it moves only its own line on the envelope view */
+static void jr_fader(uint32_t i, uint32_t v)
+{
+    static const char *const N[4] = {"ATTACK", "DECAY", "SUSTAIN", "RELEASE"};
+    track_t *t = TSEL;
+    uint32_t p = (uint32_t)clamp(t->p[P_ATK + i], 0, 127), w = jr_fpos[i];
+    jr_catch_check(t);
+    if (!((jr_caught >> i) & 1u) &&
+        ((w != 0xFFu && ((w <= p && v >= p) || (w >= p && v <= p))) || (v + 2u >= p && v <= p + 2u)))
+        jr_caught |= (uint8_t)(1u << i);
+    jr_fpos[i] = (uint8_t)v;
+    if ((jr_caught >> i) & 1u) {
+        jr_put(t, P_ATK + i, (int32_t)v);
+        jr_say10(N[i], (int32_t)v, 0, 127);
+    } else {                                            /* not yet: where it has to go */
+        jr_say10(N[i], (int32_t)p, 0, 127);
+        str_cpy(jr_name + str_len(jr_name), v < p ? " UP" : " DOWN", sizeof jr_name - str_len(jr_name));
+    }
+    jr_view = 2;
+    jr_fhot = (uint8_t)i;
+    jr_view_t = JR_VIEW_T;
+}
+
+/* Yei 0.2: fader i in the FX bank (main.c smk_faders; the Yei plays the selected track alone, so not the mixer's
+ * tracks 1..4): 1 VOLUME, 2 REV LEVEL, 3 DLY LEVEL, 4 CHORUS (0.6; DRIVE before: the FX page's knob has it. J-BEAT keeps
+ * DRIVE there: a chorus only blurs the drums), the very values the knobs set (jr_turn: VOLUME global, smk_master
+ * ramped by master_ramp; the others the patch's, gliding, the asterisk). Each takes over once it reaches the value (as
+ * the ENV bank); a value changed since by anything else (a knob, another patch, MIDI) has to be reached again. The
+ * status bar says the value (and UP / DOWN until it is reached); on a page with its knob the knob's bar is lit.
+ * J-106's chorus is a mode (OFF I II I+II): four zones of the travel, taken over once the fader is in the mode's */
+static int16_t jr_fxw[4] = {-1, -1, -1, -1};   /* the value each fader set last (-1: none, not taken over) */
+static uint8_t jr_fxpos[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+static uint8_t jr_chz = 0xFF;                   /* the zone fader 4 is in (0xFF: not known yet) */
+#define JR_CHO_H 3u                             /* .. left only this far past its edge: no flutter between two modes */
+static uint32_t jr_cho_zone(uint32_t v)
+{
+    uint32_t z = jr_chz;
+    return z > 3u || v + JR_CHO_H < z * 32u || v > z * 32u + 31u + JR_CHO_H ? v / 32u & 3u : z;
+}
+static void jr_fx_reset(void)                   /* (a new bank: every fader has to reach its value again) */
+{
+    uint32_t i;
+    for (i = 0; i < 4u; i++)
+        jr_fxw[i] = -1;
+}
+/* (main.c smk_faders) where fader i stands before it moves (power-on, a new bank): a fast first push from there that
+ * crosses the value takes it over (QA YEI-F-01: the first reading past it was taken as "no position yet") */
+static void jr_fseed(uint32_t i, uint32_t v)
+{
+    jr_fpos[i & 3u] = jr_fxpos[i & 3u] = (uint8_t)v;
+    if (i == 3u)
+        jr_chz = (uint8_t)(v / 32u & 3u);
+}
+static int jr_drums(void) { return eng_idx(TSEL->eng_req) == ENGI_DRUM; }   /* (J-BEAT) */
+static void jr_fbank_say(void)                  /* FADER BANK (ui_input.c): what the four faders set now */
+{
+    if (smk_fbank)
+        ui_say("FX: VOL REV DLY ", jr_drums() ? "DRV" : "CHO");
+    else
+        ui_say("FADER BANK ", "ENV  A D S R");
+}
+static void jr_ffx(uint32_t i, uint32_t v)
+{
+    static const char *const N[4] = {"VOLUME ", "REV LEVEL ", "DLY LEVEL ", "CHORUS "};
+    static const uint8_t ID[4] = {YEI_K_VOLUME, P_REV, P_DLY, P_CHOR};
+    track_t *t = TSEL;
+    const yei_knob_t *kn;
+    char s[8];
+    int32_t cur, p, w, x = (int32_t)v, tol = 2, tag = 0;
+    uint32_t id, k, z = jr_chz;
+    i &= 3u;
+    id = i == 3u && jr_drums() ? P_DIST : ID[i];
+    w = jr_fxpos[i];
+    cur = i ? jr_target(t, id) : smk_master;                       /* (the sends: 0..127, as the fader) */
+    p = i ? cur : (cur * 127 + 511) / 1023;
+    if (i == 3u)
+        jr_chz = (uint8_t)jr_cho_zone(v);
+    if (id == P_CHOR && eng_idx(t->eng_req) == ENGI_JUNO)          /* (J-106: the zones as the positions) */
+        w = (int32_t)z, x = jr_chz, tol = 0, tag = 0x1000;         /* (tag: a mode is never taken for a send's value) */
+    if (jr_fxw[i] != (cur | tag) && ((w != 0xFF && ((w <= p && x >= p) || (w >= p && x <= p))) ||
+                                     (x + tol >= p && x <= p + tol)))
+        jr_fxw[i] = (int16_t)(cur | tag);                          /* reached: taken over */
+    jr_fxpos[i] = (uint8_t)v;
+    if (jr_fxw[i] == (cur | tag)) {
+        int32_t n = i ? x : (x * 1023 + 63) / 127;
+        if (n != cur) {
+            if (!i)
+                smk_master = n;                                    /* (global: not the patch's) */
+            else if (tag)
+                jr_put(t, id, n);                                  /* (a mode: at once, as its pads) */
+            else
+                jr_glide(t, id, n);                                /* (as jr_step: the asterisk) */
+        }
+        jr_fxw[i] = (int16_t)((cur = n) | tag);
+    }
+    jr_fmt10(s, cur, 0, i ? 127 : 1023);
+    ui_say(id == P_DIST ? "DRIVE " : N[i], tag ? N_JUNO_CHO[cur & 3] : s);
+    if (jr_fxw[i] != (cur | tag))
+        str_cpy(ui.msg + str_len(ui.msg), x < p ? " UP" : " DOWN", sizeof ui.msg - str_len(ui.msg));
+    for (k = 0; k < 8u; k++)                                       /* the page shown has its knob: lit */
+        if ((kn = jr_knob(k)) && kn->param == id)
+            jr_hot = (uint8_t)k;
+    jr_view_t = 0;
+    ui.force = 1;
+}
+
+/* the buttons with no sequencer (Yei): BT (SAVE; held 2 s WRITE), SEQ REC (held 2 s BACK TO FACTORY), SEQ and SEQ
+ * PLAY (the panel's seq_btn: held = 1 on the press, 0 on the release, -1 cancelled). Their presses are taken from
+ * *pressed (no layer arms, no transport); ui_input drops their taps and holds (jr_poll -> 1, jr_seq_guard).
+ * A SEQ / SEQ PLAY held belongs to the panel and the patch it was pressed on: its release goes to that panel, and it
+ * is cancelled (seq_btn -1: back as before, nothing done) before a load or a save of the framework's, and when the
+ * synth, the patch (by any path) or the screen changes; the button's own release then does nothing */
+#define JR_HOLD2 2000u
+#define JR_HOLD1 700u
+static struct { uint32_t t0; uint8_t done, hint; } jr_bt[4];   /* BT, SEQ REC, SEQ, SEQ PLAY */
+static struct { const yei_panel_t *pn; uint32_t gen; uint16_t of; uint8_t on; } jr_sq[2];   /* SEQ, SEQ PLAY held */
+static uint8_t jr_polled;              /* jr_poll ran the buttons this pass (jr_seq_guard: not again) */
+static void jr_seq_cancel(uint32_t w)
+{
+    const yei_panel_t *pn = jr_sq[w].pn;
+    if (!jr_sq[w].on)
+        return;
+    jr_sq[w].on = 0;
+    if (jr_bt[2u + w].t0)
+        jr_bt[2u + w].done = 1;                         /* (its release: nothing) */
+    if (pn && pn->seq_btn) {
+        ypn_which = (uint8_t)w;
+        pn->seq_btn((int)w, -1);
+    }
+}
+static void jr_seq_cancel_all(void)
+{
+    jr_seq_cancel(0);
+    jr_seq_cancel(1);
+}
+/* every pass: a SEQ / SEQ PLAY held over another synth or another patch (loaded by any path: MIDI, the editor ..) */
+static void jr_seq_watch(void)
+{
+    uint32_t w;
+    for (w = 0; w < 2u; w++)
+        if (jr_sq[w].on && (jr_pn() != jr_sq[w].pn || jr_cur(TSEL) != jr_sq[w].of || jr_sq[w].gen != jr_load_gen))
+            jr_seq_cancel(w);
+}
+/* the buttons in mask (bit i: BT, SEQ REC, SEQ, SEQ PLAY) */
+static void jr_buttons_m(uint32_t *pressed, uint32_t mask)
+{
+    static const uint8_t L[4] = {B_SAVE, B_REC, B_SEQ, B_PLAY};
+    const yei_panel_t *pn = jr_pn();
+    uint32_t i, now = fm1_ms;
+    jr_seq_watch();
+    for (i = 0; i < 4u; i++) {
+        uint32_t bit = 1u << panel.btn[L[i]], down = (fm1_in.buttons & bit) != 0u, held;
+        if (!((mask >> i) & 1u))
+            continue;
+        if (*pressed & bit) {
+            *pressed &= ~bit;
+            if (i == 2u)
+                jr_seq_cancel(0);                       /* (one still held from before: let go first) */
+            jr_bt[i].t0 = now | 1u;
+            jr_bt[i].done = jr_bt[i].hint = 0;
+            if ((i == 1u || i == 3u) && jr_bt[4u - i].t0 && !jr_bt[4u - i].done) {   /* (0.6, Jim) SEQ PLAY + SEQ REC */
+                jr_bt[i].done = jr_bt[4u - i].done = 1;                             /* together: J-FAV */
+                jr_fav_jump();
+                continue;
+            }
+            if (i == 2u && pn && pn->seq_btn) {
+                jr_sq[i - 2u].pn = pn;                  /* SEQ / SEQ PLAY: pressed, on this panel and patch */
+                jr_sq[i - 2u].of = (uint16_t)jr_cur(TSEL);
+                jr_sq[i - 2u].gen = jr_load_gen;
+                jr_sq[i - 2u].on = 1;
+                ypn_which = (uint8_t)(i - 2u);
+                pn->seq_btn((int)(i - 2u), 1);
+            }
+        }
+        if (!jr_bt[i].t0)
+            continue;
+        held = now - (jr_bt[i].t0 & ~1u);
+        if (down) {
+            if (jr_bt[i].done)
+                continue;
+            if (i < 2u && held >= JR_HOLD2) {
+                jr_bt[i].done = 1;
+                if (i == 0u)
+                    jr_write_toggle();                  /* BT held: WRITE (save as) */
+                else
+                    jr_factory();                       /* SEQ REC held: back to factory */
+            } else if (i < 2u && held >= 600u && !jr_bt[i].hint) {
+                jr_bt[i].hint = 1;
+                ui_message(i == 0u ? jr_write ? "HOLD: CANCEL WRITE" : "HOLD: SAVE AS" : "HOLD: BACK TO FACTORY");
+            }
+            continue;
+        }
+        jr_bt[i].t0 = 0;                                /* let go */
+        if (jr_bt[i].done)
+            continue;
+        if (i == 0u) {                                  /* BT tapped: SAVE (in WRITE: cancel) */
+            if (jr_write)
+                jr_write_toggle();
+            else
+                jr_save_here();
+        } else if (i == 1u) {                           /* (0.6, JJ) SEQ REC tapped: the next synth */
+            if (jr_bt[i].hint)
+                ui_message("HOLD 2 S: TO FACTORY");
+            else
+                jr_synth_jump(1);
+        } else if (i == 3u) {                           /* (0.6, JJ) SEQ PLAY tapped: the synth before */
+            jr_synth_jump(-1);
+        } else if (jr_sq[i - 2u].on) {
+            jr_sq[i - 2u].on = 0;                       /* SEQ / SEQ PLAY: let go, to the panel it was pressed on */
+            if (jr_sq[i - 2u].pn->seq_btn) {
+                ypn_which = (uint8_t)(i - 2u);
+                jr_sq[i - 2u].pn->seq_btn((int)(i - 2u), 0);
+            }
+        }
+    }
+}
+static void jr_buttons(uint32_t *pressed) { jr_buttons_m(pressed, 15u); }
+/* the panel's screen shown or left (on: jr_active): a SEQ function held let go */
+static void jr_screen_check(int on)
+{
+    static uint8_t was;
+    if ((uint8_t)(on != 0) != was) {
+        was = (uint8_t)(on != 0);
+        jr_seq_cancel_all();
+    }
+}
+
+/* Yei 0.3: the ARP button on a Yei synth's track (the panel's screen and Felucca's pages; not in the menu, a dialog,
+ * NAME or with a layer's button held): a tap (let go before JR_LR_HOLD) the arpeggiator on / off, as pad 15 was (a
+ * performance switch: kept across presets, not the preset's); held JR_LR_HOLD its pages (open_family: ARP, again ARP
+ * 2), once, the release then nothing. ok 0: not ours (a press stays Felucca's, one held is forgotten) */
+static uint32_t jr_arp_t0;             /* ARP down since (fm1_ms | 1), 0 none */
+static uint8_t jr_arp_fired;           /* .. its hold done */
+static void jr_arp_btn(uint32_t *pressed, int ok)
+{
+    uint32_t bit = 1u << panel.btn[B_ARP];
+    track_t *t = TSEL;
+    if (!ok) {
+        jr_arp_t0 = 0;
+        return;
+    }
+    if (*pressed & bit) {
+        *pressed &= ~bit;
+        jr_arp_t0 = fm1_ms | 1u;
+        jr_arp_fired = 0;
+    }
+    if (!jr_arp_t0)
+        return;
+    if (fm1_in.buttons & bit) {
+        if (!jr_arp_fired && fm1_ms - (jr_arp_t0 & ~1u) >= JR_LR_HOLD) {
+            jr_arp_fired = 1;
+            open_family(FAM_ARP);
+        }
+        return;
+    }
+    jr_arp_t0 = 0;
+    if (jr_arp_fired)
+        return;
+    yei_put_moment(t, P_AMODE, t->p[P_AMODE] ? 0 : 1);   /* (UP; SEQ PLAY and the ARP page set the others) */
+    ui_say("ARP ", t->p[P_AMODE] ? "ON" : "OFF");
+    ui.force = 1;
+}
+
+/* Yei 0.3 (approved item 13): the NOTE REPEAT button (B_LFO) on a Yei synth's track is HOLD, as pad 14 was: a tap
+ * on / off (a performance switch: kept across presets, not the preset's, no asterisk), its LED lit while on (ui_input.c
+ * ui_leds). Felucca's LFO pages it opened were never reached from a Yei track (ui_input.c: "ON THE PANEL"). ok 0: not
+ * ours (the press stays Felucca's) */
+static void jr_hold_btn(uint32_t *pressed, int ok)
+{
+    uint32_t bit = 1u << panel.btn[B_LFO];
+    track_t *t = TSEL;
+    if (!ok || !(*pressed & bit))
+        return;
+    *pressed &= ~bit;
+    if (!YEI_HOLD_SOLO && !t->p[P_AMODE] && !t->p[P_AHOLD]) {   /* (0.5, JJ: HOLD only with the ARP) */
+        ui_message("HOLD: ARP IS OFF");
+        return;
+    }
+    yei_put_moment(t, P_AHOLD, !t->p[P_AHOLD]);
+    ui_say("HOLD ", t->p[P_AHOLD] ? "ON" : "OFF");
+    ui.force = 1;
+}
+
+/* Yei 0.4 (JJ): PARA (B_EDIT) on the panel's screen: the list of every parameter on (jr_plv), again: off. Felucca's EDIT
+ * pages it opened were never a Yei synth's (ui_input.c: "ON THE PANEL"). ok 0: not ours */
+static void jr_para_btn(uint32_t *pressed, int ok)
+{
+    uint32_t bit = 1u << panel.btn[B_EDIT];
+    if (!ok || !(*pressed & bit))
+        return;
+    *pressed &= ~bit;
+    jr_plv = !jr_plv;
+    jr_pads = 0;
+    ui_message(jr_plv ? "PARA: ALL PARAMETERS" : "PARA: OFF");
+    ui.force = 1;
+}
+
+/* Yei 0.4 (QA UI-01..03, "only synths"): FX, GLOBE and SCALE on a Yei synth's track never open Felucca's pages (FX 1/7,
+ * SONG, SCL) nor their quick layers (ui_layer.c layer_bits): FX the panel's FX page, GLOBE and SCALE the panel's
+ * screen. ok 0: not ours */
+static void jr_legacy_btn(uint32_t *pressed, int ok)
+{
+    uint32_t fx = 1u << panel.btn[B_FX], m = fx | 1u << panel.btn[B_GLO] | 1u << panel.btn[B_SCL] | 1u << panel.btn[B_ENV];
+    track_t *t = TSEL;
+    if (!ok || !(*pressed & m))
+        return;
+    go_home();
+    if (*pressed & 1u << panel.btn[B_SCL]) {            /* (0.5, JJ) SCALE: the arpeggio's type, UP DN UPDN .. round (the
+                                                         * ARP off: on, UP); a performance setting, kept across presets */
+        int32_t md = t->p[P_AMODE] + 1, mx = track_desc(t, P_AMODE)->max;
+        if (md > mx)
+            md = 1;
+        yei_put_moment(t, P_AMODE, md);
+        ui_say("ARP ", N_AMODE[md]);
+    } else if (*pressed & 1u << panel.btn[B_ENV]) {     /* (0.5, JJ) CHORD: the arpeggio's rate, 1/4 1/8 1/8T 1/16
+                                                         * 1/16T 1/32 round (N_DIV's) */
+        static const uint8_t RT[6] = {0, 1, 4, 2, 5, 3};
+        uint32_t k;
+        for (k = 0; k < 6u && RT[k] != t->p[P_ARATE]; k++)
+            ;
+        k = k >= 5u ? 0u : k + 1u;
+        yei_put_moment(t, P_ARATE, RT[k]);
+        ui_say("ARP RATE ", N_DIV[RT[k]]);
+    } else if (*pressed & fx) {
+        jr_fx_page();
+        ui_message("FX PAGE");
+    } else if (*pressed & 1u << panel.btn[B_GLO]) {
+        ml_toggle();                                    /* (0.4.1, Marketing: GLOBE was MIDI LEARN's only way in, the
+                                                         * D4 layer; now GLOBE itself: on, a knob, a CC; GLOBE: done) */
+    } else {
+        ui_message("ON THE PANEL");
+    }
+    *pressed &= ~m;
+    ui.force = 1;
+}
+
+/* Yei: SEQ, SEQ PLAY and SEQ REC are never Felucca's sequencer, on any screen (ui_input, every pass, after jr_poll).
+ * On the panel's screen they are the panel's (jr_poll ran them; on the host, here); on Felucca's pages of a Yei synth's
+ * track (ARP, FX, the layers ..) they still do the synth's function (SEQ REC held: back to factory); in the menu, a
+ * dialog or NAME, or on another engine's track: nothing (a SEQ function held: cancelled). No recording, by any path
+ * (song.rec off: MIDI, the editor). -> 1: BT was the panel's too (SAVE, WRITE): Felucca's SAVE does nothing */
+static int jr_seq_guard(uint32_t *pressed)
+{
+    uint32_t m = 1u << panel.btn[B_REC] | 1u << panel.btn[B_SEQ] | 1u << panel.btn[B_PLAY], k;
+    int took = 0, on = jr_active();
+    song.rec = 0;
+    jr_screen_check(on);
+    jr_arp_btn(pressed, jr_track() && !ui.menu && !ui.confirm && !name_on() && !ui.ly);
+    jr_hold_btn(pressed, jr_track() && !ui.menu && !ui.confirm && !name_on() && !ui.ly);
+    jr_para_btn(pressed, on && !jr_patch && !jr_write);
+    jr_legacy_btn(pressed, YEI && jr_track() && !ui.menu && !ui.confirm && !name_on() && !jr_write);
+    if (on) {
+        if (!jr_polled)
+            jr_buttons(pressed);
+        took = 1;
+    } else if (jr_track() && !ui.menu && !ui.confirm && !name_on()) {
+        jr_bt[0].t0 = 0;                                /* (BT: not the panel's SAVE here) */
+        jr_buttons_m(pressed, 14u);
+        if (YEI) {                                      /* Yei 0.4 (QA UI-01): BT on Felucca's pages (ARP's) never */
+            uint32_t bt = 1u << panel.btn[B_SAVE];      /* opens its SLOT pages (another way to write the USER */
+            if (*pressed & bt) {                        /* slots): the panel's screen, where BT saves */
+                *pressed &= ~bt;
+                go_home();
+                ui_message("ON THE PANEL");
+                ui.force = 1;
+            }
+            took = 1;                                   /* (ui_input: Felucca's SAVE, tap or held, nothing) */
+        }
+    } else {
+        jr_seq_cancel_all();
+        for (k = 0; k < 4u; k++)
+            jr_bt[k].t0 = 0;
+    }
+    *pressed &= ~m;
+    jr_polled = 0;
+    return took;
+}
+
+/* once a pass of ui_input, before anything else reads the knobs: the pads, the knobs, KNOB BANK, PATCH, < >, BT, SEQ
+ * REC, SEQ, SEQ PLAY. kb: KNOB BANK pressed (taken); home: PATCH tapped (BT_TAP: taken); lr: < or > (taken).
+ * -> 1: the panel is active */
+static int jr_poll(uint32_t *kb, uint32_t *home, uint32_t *pressed, int32_t *lr)
+{
+    int on = jr_active();
+    uint32_t hits, k, p, nt, tt[4];
+    static const yei_panel_t *ml_pn;                    /* (0.5, QA M-1) MIDI LEARN ends with another synth */
+    if (ui.ml.on && ml_pn && ml_pn != jr_pn()) {
+        ml_off();
+        ui_message("LEARN DONE");
+    }
+    ml_pn = ui.ml.on ? jr_pn() : 0;
+    jr_screen_check(on);
+    smk_k1_jr = (uint8_t)on;
+    smk_pad_fn = jr_pad_fns();
+    smk_pad_jr = (uint8_t)on;
+    smk_pad_tap = on && !jr_patch && !jr_write ? JR_PAD_TAP + 1u : 0u;
+    k = fm1__lock();
+    hits = smk_pad_hits;
+    smk_pad_hits = 0;
+    nt = smk_tap_n;
+    smk_tap_n = 0;
+    for (p = 0; p < nt; p++)
+        tt[p] = smk_tap_ms[p];
+    fm1__unlock(k);
+    if (!on) {
+        if (jr_was)
+            jr_patch = jr_write = 0;
+        jr_was = 0;
+        jr_lr_d = 0;                                    /* (a < / > held: not the panel's any more) */
+        jr_bt[0].t0 = 0;                                /* (SEQ REC, SEQ, SEQ PLAY: jr_seq_guard, on any screen) */
+        if (*home == BT_TAP && jr_track() && !ui.home && !ui.menu && !ui.confirm && !ui.layer && !ui.ly &&
+            !name_on()) {                               /* on one of Felucca's pages (MIXER, CLOCK ..) of a Yei */
+            go_home();                                  /* track: PATCH goes straight back to the panel's screen */
+            *home = BT_NONE;
+        }
+        if (YEI && *kb && jr_track() && !ui.home && !ui.menu && !ui.confirm && !name_on()) {
+            go_home();                                  /* (0.4, QA UI-07: KNOB BANK on ARP's page opened MENU; */
+            *kb = 0;                                    /* the panel's screen, where it changes page) */
+            ui.force = 1;
+        }
+        return 0;
+    }
+    jr_was = 1;
+    if (jr_pn() != jr_pshown) {                         /* another synth: its first page, its first knob */
+        jr_pshown = jr_pn();
+        jr_page = (uint8_t)(jr_pads ? 2u : 0u);         /* (0.3.1, JJ: the PADS page stays PADS: its knobs the FX's, */
+                                                        /* as when reached from FX) */
+        jr_hot = jr_first_knob();
+        ui.force = 1;
+    }
+    jr_buttons(pressed);
+    jr_polled = 1;
+    if (*kb) {                                          /* KNOB BANK: the knobs' next page */
+        jr_page_next();
+        *kb = 0;
+    }
+    /* < / >: the patches (not MIXER / CLOCK). Yei 0.2: a tap steps one on its release; held JR_LR_HOLD the next /
+     * previous synth (jr_synth_jump), and its release nothing (no preset stepped first: the hold's load is the only
+     * one). A press of the other while one is held takes over */
+    if (*lr) {
+        jr_lr_d = (int8_t)*lr;
+        jr_lr_ms = fm1_ms;
+        jr_lr_fired = 0;
+        *lr = 0;
+    }
+    if (jr_lr_d) {
+        if (fm1_in.buttons & 1u << (jr_lr_d > 0 ? JR_BTN_R : JR_BTN_L)) {
+            if (!jr_lr_fired && fm1_ms - jr_lr_ms >= JR_LR_HOLD) {
+                jr_lr_fired = 1;
+                jr_synth_jump(jr_lr_d);
+            }
+        } else {
+            if (!jr_lr_fired)
+                jr_patch_step(jr_lr_d);
+            jr_lr_d = 0;
+        }
+    }
+    if (*home == BT_TAP) {
+        *home = BT_NONE;
+        if (jr_write) {
+            jr_write = 0;
+            ui_message("WRITE CANCELLED");
+        } else if (ui.ml.on) {                          /* (0.5, QA M-1: PATCH ends MIDI LEARN, only that) */
+            ml_off();
+            ui_message("LEARN DONE");
+        } else {
+            jr_patch ^= 1u;
+            jr_plv = 0;                                 /* (0.5, JJ: PATCH closes PARA's list; PATCH again: the bars) */
+            if (jr_patch) {                             /* (the list played, the page of the preset playing) */
+                uint32_t c = jr_cur(TSEL);
+                jr_plist = (uint8_t)jr_list_cur(TSEL);
+                jr_ppage = (uint8_t)(c == YEI_NONE ? 0u : jr_lin(c) / 8u);
+            }
+            ui_message(jr_patch ? "PADS: PATCH" : "PADS: SWITCHES");
+        }
+        ui.force = 1;
+    }
+    if (jr_patch && (*pressed & 1u << panel.btn[B_OCTDN])) {   /* PATCH: OCT- / OCT+ the 64 before / after, the list
+                                                         * before / after (and not the octave) */
+        jr_patch_window(-1);
+        *pressed &= ~(1u << panel.btn[B_OCTDN]);
+    }
+    if (jr_patch && (*pressed & 1u << panel.btn[B_OCTUP])) {
+        jr_patch_window(1);
+        *pressed &= ~(1u << panel.btn[B_OCTUP]);
+    }
+    for (p = 0; hits; p++, hits >>= 1)
+        if ((hits & 1u) && !(p == JR_PAD_TAP && nt))
+            jr_pad(p);
+    for (p = 0; p < nt; p++) {                          /* TAP: each press with its time */
+        jr_tap(tt[p]);
+        ui.force = 1;
+    }
+    jr_glide_run();                                     /* (the knobs' values on their way) */
+    ypn_poll();                                         /* (0.5: the switches: glide, let go when edited) */
+    jr_knobs();
+    return 1;
+}
+
+static void jr_rgb(uint32_t c, uint32_t pct, uint8_t *q)   /* 0xRRGGBB at pct % */
+{
+    q[0] = (uint8_t)(((c >> 16) & 255u) * pct / 100u);
+    q[1] = (uint8_t)(((c >> 8) & 255u) * pct / 100u);
+    q[2] = (uint8_t)((c & 255u) * pct / 100u);
+}
+
+/* pad p's LED (0xRRGGBB, as sent; *lit its light, 0 dark .. 100): the synth's colour at the light its pad_lit gives
+ * (yei_panel.h: the rule), TAP red, always full; (0.6, JJ) dark is dark (it was a tenth: the least of two options looked
+ * like an off), a free pad too. The PATCH / WRITE layers': the chosen full, what there is to choose a tenth. The PADS page
+ * draws the same (jr_center_pads) */
+static uint32_t jr_pad_col(const yei_panel_t *pn, uint32_t p, uint32_t *lit)
+{
+    static const uint32_t PURPLE = 0x9646FF, RED = 0xFF0000;
+    uint32_t c, pct, cur = jr_cur(TSEL);
+    uint8_t q[3];
+    if (jr_write) {                                     /* WRITE: red, USER's pages and the page chosen */
+        c = RED;
+        pct = p < 8u ? p == jr_ppage : 1u;
+        if (p < 8u && p >= JR_NUSER / 8u)
+            pct = 0, c = PURPLE;
+    } else if (jr_patch) {                              /* PATCH: purple, the page chosen and the preset playing lit;
+                                                         * a pad past the list's last dark */
+        uint32_t l = jr_plist % JR_NLIST, n = jr_list_len(l), k;
+        c = PURPLE;
+        if (p < 8u) {
+            k = (jr_ppage / 8u * 8u + p) * 8u;
+            pct = p == jr_ppage % 8u;
+        } else {
+            k = jr_ppage * 8u + (p - 8u);
+            pct = k < n && cur == jr_list_at(l, k);
+        }
+        if (k >= n)
+            c = 0, pct = 0;
+    } else {
+        c = jr_pad_def(pn, p)->col;
+        pct = p == JR_PAD_TAP ? 1u : pn->pad_lit ? (uint32_t)pn->pad_lit((int)p) : 0u;
+        if (!pct)
+            c = 0;
+    }
+    *lit = pct == 1u || pct > 100u ? 100u : pct;
+    jr_rgb(c, *lit ? *lit : 10u, q);
+    return (uint32_t)q[0] << 16 | (uint32_t)q[1] << 8 | q[2];
+}
+/* the pad LEDs (ui_input.c smk_leds) */
+static void jr_pad_leds(void)
+{
+    const yei_panel_t *pn = jr_pn();
+    uint32_t p, c, l;
+    if (!pn)
+        return;
+    for (p = 0; p < 16u; p++) {
+        c = jr_pad_col(pn, p, &l);
+        padled_set(p, (uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c);
+    }
+    fm1_led[SMK_BTN_KNOB_BANK] = jr_page != 0u || jr_pads;   /* KNOB BANK lit: a page other than the first */
+}
+
+/* ------------------------------------------------------------------ the screen --- */
+/* 240 x 240, Yei 0.4 screen B (UX's mock-up B, edicion-especial/distintivo/pantalla-0.3.1/scr031.py): the status
+ * bar (0-27: the synth's name and the "Yei" signature, its state, the battery upright with its percent; a message takes
+ * the whole line), the band with the preset's name (28-67, Rajdhani 40 at most), the centre (68-194: the knob's name and
+ * value, the page's 8 bars and their labels; the envelope for a moment after a fader, the PARA list, or the PATCH /
+ * WRITE list), the footer (195-239: the knobs' page big, the preset's number small with EDITED above it, the faders'
+ * bank big). Each part is redrawn only when what it shows changes (a hash of it). Colours: the panel's */
+#define JR_BLACK RGB(5, 5, 6)
+#define JR_WHITE RGB(255, 255, 255)
+#define JR_GRAY RGB(154, 150, 141)
+#define JR_AMBER RGB(242, 180, 65)
+#define JR_PURPLE RGB(180, 156, 245)
+#define JR_TEAL RGB(79, 209, 197)
+#define JR_TRACK RGB(28, 29, 33)
+#define JR_LED_ON RGB(255, 59, 47)
+#define JR_SIG_AMBER RGB(255, 182, 74) /* the "Yei" signature (#ffb64a) and its underline (#e3cf5c) */
+#define JR_SIG_LINE RGB(227, 207, 92)
+#define JR_HEAD_H 28                   /* (Yei 0.4, screen B) the status bar: rows 0..27 */
+#define JR_STAT_Y 8                    /* .. its small text (AF_S): capitals on rows 11..19 */
+#define JR_BAND_H 40                   /* the preset's band: rows 28..67 */
+#define JR_FOOT_H 45                   /* the footer: rows 195..239 */
+#define JR_CTR_H (240 - JR_HEAD_H - JR_BAND_H - JR_FOOT_H)   /* the centre: rows 68..194 (127) */
+#define JR_BAT_X 212                   /* the battery, upright: 18 x 21 from (212, 5; 0.5, JJ: 216 lost its right edge on the SMK), its tip on rows 2..4 */
+#define JR_BAR_X 13                    /* the bars (centre's rows): 8 tracks 12 px wide every 28 px from x 13, */
+#define JR_BAR_Y 23                    /* .. rows 23..107 (screen 91..175), labels' capitals from 179 */
+#define JR_BAR_H 85
+#define JR_BAR_B (JR_BAR_Y + JR_BAR_H - 1)
+
+static uint32_t jr_h(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
+static uint32_t jr_hs(uint32_t h, const char *s) { while (*s) h = jr_h(h, (uint8_t)*s++); return h; }
+
+/* the panel's name (Yei 0.1.1, UX's mock-up 2): as text, Rajdhani Bold 24 (AF_J, capitals 16 px), white, no stripes,
+ * from x 8 on baseline 20; then, 8 px after it, the "Yei" signature (variant B: Mr Dafoe, amber, 26 px wide, its
+ * letters centred on row 12, a 1 px yellow underline; tools/gen_jr_logo.py: build/gen/yei_logos.h). -> its right end */
+static int32_t jr_logo_w(const yei_panel_t *pn, int sig)   /* its right end, drawn with the signature or not */
+{
+    return 8 + text_w(&AF_J, pn->logo ? pn->logo : "") + (sig ? 8 - YEI_SIG_DX + (int32_t)YEI_SIG_W : 0);
+}
+static int32_t jr_draw_logo(const yei_panel_t *pn, int sig)
+{
+    int32_t x = cv_text(8, 20 - (int32_t)AF_J.asc, &AF_J, pn->logo ? pn->logo : "", JR_WHITE) + 8;
+    if (!sig)                                           /* (no room: the arpeggio's state takes it, jr_draw_status) */
+        return x - 8;
+    cv_alpha(x - YEI_SIG_DX, 12 - YEI_SIG_DY, YEI_SIG_W, YEI_SIG_H, YEI_SIG_A, ramp(JR_SIG_AMBER, JR_BLACK));
+    cv_alpha(x - YEI_SIG_DX, 12 - YEI_SIG_DY, YEI_SIG_W, YEI_SIG_H, YEI_SIG_U, ramp(JR_SIG_LINE, JR_BLACK));
+    return x - YEI_SIG_DX + (int32_t)YEI_SIG_W;
+}
+
+static char jr_arp_txt[16];            /* (tests) the arpeggio's state the status bar shows */
+/* (Yei 0.4, screen B) the battery's percent, from the SMK-37's measured discharge (LIVEnPERF lnp_batt.c: {reading,
+ * minutes left}, Jim's Pro 2026-12-10; 0.6.2: its readings lagged 31 behind, but the first: main.c's filter); -1: powered by USB, or no reading yet (the emulator) */
+static const uint16_t JR_BT[][2] = {{651, 578}, {620, 530}, {604, 456}, {587, 365}, {572, 304},
+                                    {558, 243}, {547, 152}, {535, 91}, {528, 60}};
+#define JR_BTL (NELEM(JR_BT) - 1u)                   /* its last row */
+static int32_t jr_batt_pct(void)
+{
+    int32_t r = song.batt_raw, m = JR_BT[JR_BTL][1];
+    uint32_t i;
+    if (!r || (usb.config && !usb.suspended))
+        return -1;
+    if (r >= JR_BT[0][0])
+        return 100;
+    for (i = 1; i <= JR_BTL; i++)
+        if (r >= JR_BT[i][0]) {
+            m = JR_BT[i][1] + (int32_t)(JR_BT[i - 1][1] - JR_BT[i][1]) * (r - JR_BT[i][0]) /
+                                  (int32_t)(JR_BT[i - 1][0] - JR_BT[i][0]);
+            break;
+        }
+    if (i > JR_BTL)                                      /* (under the table: its last hour reads flat) */
+        m = r * JR_BT[JR_BTL][1] / JR_BT[JR_BTL][0] - (JR_BT[JR_BTL][0] - r) * 4;
+    return clamp(m * 100 / JR_BT[0][1], 0, 100);
+}
+/* .. drawn upright with the percent in it (UX's mock-up B): green over 30, amber to 15, red under; USB: the bolt */
+static void jr_draw_batt(int32_t pct)
+{
+    const int32_t x = JR_BAT_X, y = 5, w = 18, h = 21;
+    uint16_t c = pct > 30 ? RGB(110, 200, 120) : pct > 15 ? JR_AMBER : RGB(235, 80, 70), ol = RGB(200, 200, 200);
+    char b[4];
+    int32_t fh;
+    cv_rect(x + w / 2 - 3, y - 3, 6, 3, ol);
+    cv_rrect(x, y, w, h, 2, ol, JR_BLACK);
+    cv_rect(x + 1, y + 1, w - 2, h - 2, JR_BLACK);
+    if (pct < 0) {                                      /* USB: a bolt in the same box (0.6, Jim's photo: Felucca's 24 px
+                                                         * charging icon reached x 239, past the SMK's visible edge) */
+        uint16_t bc = RGB(255, 210, 60);
+        cv_line_t(x + 11, y + 3, x + 6, y + 11, bc, 2);
+        cv_line_t(x + 6, y + 11, x + 12, y + 10, bc, 2);
+        cv_line_t(x + 12, y + 10, x + 7, y + 18, bc, 2);
+        return;
+    }
+    fh = (h - 4) * pct / 100;
+    if (fh > 0)
+        cv_rect(x + 2, y + h - 2 - fh, w - 4, fh, ux_mix(JR_BLACK, c, 55));
+    fmt_int(b, pct);
+    if (text_w(&AF_S, b) > w - 2)                       /* ("100" is wider than the battery: 99) */
+        str_cpy(b, "99", sizeof b);
+    cv_text_in(x, y + CAP_IN(S, h), w, &AF_S, b, JR_WHITE, ux_mix(JR_BLACK, c, 55));
+}
+static void jr_draw_status(const yei_panel_t *pn)
+{
+    static uint32_t last;
+    const track_t *t = TSEL;
+    int32_t pct = jr_batt_pct(), mode = clamp(t->p[P_AMODE], 0, (int32_t)NELEM(N_AMODE) - 1), x;
+    int32_t arp = mode | (t->p[P_AHOLD] ? 0x100 : 0);   /* the arpeggio's mode and HOLD, as the pads set them */
+    char ab[16];
+    const char *st = pn->status ? pn->status() : 0;
+    uint32_t h = jr_h(jr_h(jr_h(2166136261u, (uint32_t)pct), (uint32_t)arp), ui.msg_t ? 1u : 0u);
+    h = jr_hs(jr_h(h, (uint32_t)(uintptr_t)pn), st ? st : "");
+    if (ui.msg_t)
+        h = jr_hs(h, ui.msg);
+    if (h == last && !ui.force)
+        return;
+    last = h;
+    cv_begin(240, JR_HEAD_H, JR_BLACK);
+    /* Yei 0.4, screen B (UX's mock-up B, edicion-especial/distintivo/pantalla-0.3.1): one line, the synth's name
+     * (Rajdhani 24) and the "Yei" signature, its state right (CH I, HOLD, ARP) up to x 208, the battery upright.
+     * A message (2.5 s at least) takes the whole line, amber, the synth's name left out while it shows (JJ) */
+    jr_draw_batt(pct);
+    jr_arp_txt[0] = 0;
+    if (ui.msg_t || ui.ml.on) {                         /* (0.5, QA M-1: MIDI LEARN on: its line stays, amber) */
+        char lb[24];
+        const char *m = ui.msg;
+        const aafont_t *f;
+        if (!ui.msg_t) {
+            if (ui.ml.pick) {
+                str_cpy(lb, "LEARN ", sizeof lb);
+                ml_name(lb + 6);
+                str_cpy(lb + str_len(lb), ": SEND CC", sizeof lb - str_len(lb));
+            } else {
+                str_cpy(lb, "LEARN: TURN A KNOB", sizeof lb);
+            }
+            m = lb;
+        }
+        f = text_w(&AF_M, m) <= JR_BAT_X - 16 ? &AF_M : &AF_S;
+        cv_text_in(4, CAP_IN(S, JR_HEAD_H) + (f == &AF_M ? (int32_t)AF_S_CAP_Y - AF_M_CAP_Y - 1 : 0),
+                   JR_BAT_X - 8, f, m, JR_AMBER, JR_BLACK);
+    } else {
+        int32_t xr = JR_BAT_X - 8, xl, sw = st && st[0] ? text_w(&AF_S, st) + 8 : 0, k;
+        int sig = 1;
+        x = xr;
+        if (arp) {                                      /* "UPDN", "CHORD HOLD", "HOLD" (no arpeggio: the notes held) */
+            const char *mn = mode ? N_AMODE[mode] : "";
+            /* too long beside the name: HOLD as H; then the "Yei" signature left out; then ARP H */
+            for (k = 0; k < 4; k++) {
+                if (k == 2)
+                    sig = 0;
+                str_cpy(ab, k == 3 && mode ? "ARP" : mn, sizeof ab);
+                if (arp & 0x100) {
+                    if (ab[0])
+                        str_cpy(ab + str_len(ab), " ", sizeof ab - str_len(ab));
+                    str_cpy(ab + str_len(ab), k & 1 || k == 3 ? "H" : "HOLD", sizeof ab - str_len(ab));
+                }
+                xl = jr_logo_w(pn, sig) + 6;
+                if (xr - text_w(&AF_S, ab) - 10 - sw >= xl)
+                    break;
+            }
+            str_cpy(jr_arp_txt, ab, sizeof jr_arp_txt);
+            x = cv_text_r(xr, JR_STAT_Y, &AF_S, ab, JR_AMBER, JR_BLACK) - 10;
+            cv_rrect(x + 1, JR_STAT_Y + 4, 6, 6, 3, JR_AMBER, JR_BLACK);
+            x -= 8;
+        }
+        xl = jr_logo_w(pn, sig) + 6;
+        jr_draw_logo(pn, sig);
+        if (st && st[0] && x - text_w(&AF_S, st) >= xl)  /* the panel's state (J-106: the chorus mode) */
+            cv_text_r(x, JR_STAT_Y, &AF_S, st, JR_TEAL, JR_BLACK);
+    }
+    cv_blit(0, 0);
+}
+
+static void jr_draw_name(const yei_panel_t *pn)
+{
+    static uint32_t last;
+    const track_t *t = TSEL;
+    uint32_t cur = jr_cur(t);
+    int dirty = jr_dirty && jr_dirty_of == cur;
+    char b[24];
+    uint32_t h;
+    if (cur == YEI_NONE)
+        str_cpy(b, ENGINES[eng_idx(t->eng_req)]->presets && ENGINES[eng_idx(t->eng_req)]->npresets ?
+                   ENGINES[eng_idx(t->eng_req)]->presets[t->preset % ENGINES[eng_idx(t->eng_req)]->npresets].name : "-",
+                sizeof b);
+    else
+        jr_name_of(cur, b);
+    h = jr_h(jr_h(jr_hs(jr_h(2166136261u, cur), b), (uint32_t)dirty), pn->band);
+    if (h == last && !ui.force)
+        return;
+    last = h;
+    if (dirty)                                          /* changed: the asterisk (the Juno's MANUAL) */
+        str_cpy(b + str_len(b), "*", sizeof b - str_len(b));
+    cv_begin(240, JR_BAND_H, pn->band);
+    /* Yei 0.4, screen B: the band at three quarters of 0.3's height (rows 28..67); the name in Rajdhani Bold 40 (AF_R,
+     * capitals 26 px) from x 7, centred on the band; one wider than 226 px a size down: 34 (AF_P, 22), 24 (AF_J, 16;
+     * bold: twice, 1 px apart), else AF_M. (EDITED: in the footer, jr_draw_bank) */
+    if (text_w(&AF_R, b) <= 226)
+        cv_text(7, CAP_IN(R, JR_BAND_H), &AF_R, b, JR_WHITE);
+    else if (text_w(&AF_P, b) <= 226)
+        cv_text(7, CAP_IN(P, JR_BAND_H), &AF_P, b, JR_WHITE);
+    else if (text_w(&AF_J, b) <= 226) {
+        cv_text(7, CAP_IN(J, JR_BAND_H), &AF_J, b, JR_WHITE);
+        cv_text(8, CAP_IN(J, JR_BAND_H), &AF_J, b, JR_WHITE);
+    } else
+        cv_text(7, CAP_IN(M, JR_BAND_H), &AF_M, b, JR_WHITE);
+    cv_blit(0, JR_HEAD_H);
+}
+
+/* Yei 0.4, screen B: the footer (rows 195..239): left, the knobs' page big in its colour under a small KNOBS; right,
+ * the faders' bank big in a pill (ENV white, FX blue: FADER BANK, ui_input.c smk_fbank) under a small FADERS; between
+ * them the preset's number in its list, small, EDITED above it (the user's version of the preset playing) or what the
+ * preset comes from (J-106: 106 / 60; USER: USER; PATCH / WRITE: the list browsed, the number its page's range); (0.6)
+ * LIM, the output limiter's dB, right of KNOBS (jr_lim_text) */
+#define JR_FB_L (231 - 10 - text_w(&AF_K, "ENV"))  /* the ENV pill's left */
+static int32_t jr_draw_fbank(uint16_t bg)              /* -> the pill's left */
+{
+    uint16_t fc = smk_fbank ? YEI_FX_COL : RGB(235, 235, 235);
+    const char *s = smk_fbank ? "FX" : "ENV";
+    int32_t w = text_w(&AF_K, s) + 10, x = 231 - w;
+    cv_text_r(231, 2, &AF_S, "FADERS", ux_mix(bg, JR_WHITE, 65), bg);
+    cv_rrect(x, 15, w, 28, 3, fc, bg);
+    cv_text_in(x, 15 + 5 - ((int32_t)AF_K.asc - 18), w, &AF_K, s, JR_BLACK, fc);   /* (capitals 18 px on the pill's middle) */
+    return x;
+}
+/* (0.6) LIM: how much the output limiter (fx.c master_out) turns the sound down now, in dB with one decimal: green 0
+ * (nothing), yellow from 0.1, red over 3. Its true lowest gain: every sample's peak since the last look (lim_top) and
+ * where it stands (lim_env, on its way back). The highest is held JR_LIM_HOLD so it can be read; looked at every
+ * JR_LIM_MS and drawn, only that number, when it changes */
+#define JR_LIM_MS 125u
+#define JR_LIM_HOLD 1000u
+#define JR_LIM_X 56                    /* in the footer's first row, between KNOBS and the preset's EDITED / 106 */
+#define JR_LIM_W 64
+static struct { uint32_t t, hold; uint16_t db, pk, drawn; } jr_lm;   /* the number shown (tenths of a dB), the peak since t */
+static uint32_t jr_lim_db10(uint32_t e)                 /* 20 log10(e / LIM_T) in tenths, rounded (integers: log2 by squares) */
+{
+    uint32_t l = 0, k, x;
+    for (; e >= 2u * LIM_T; e >>= 1)
+        l++;
+    x = e <= LIM_T ? 32768u : (e << 15) / LIM_T;        /* 1 .. 2, Q15 */
+    for (k = 0; k < 10u; k++) {
+        x = x * x >> 15;
+        l <<= 1;
+        if (x >> 16)
+            x >>= 1, l++;
+    }
+    return (l * 60206u + 512000u) / 1024000u;           /* (6.0206 dB an octave) */
+}
+static void jr_lim_poll(void)
+{
+    uint32_t k = fm1__lock(), d, now = fm1_ms;
+    int32_t top = lim_top, env = lim_env;
+    lim_top = 0;
+    fm1__unlock(k);
+    if (now - jr_lm.t >= JR_LIM_HOLD)                   /* (back from another screen: not what was played there) */
+        top = jr_lm.pk = 0, jr_lm.t = jr_lm.hold = now - JR_LIM_HOLD;
+    d = jr_lim_db10((uint32_t)(top > env ? top : env));
+    if (d > jr_lm.pk)
+        jr_lm.pk = (uint16_t)(d < 999u ? d : 999u);
+    if (now - jr_lm.t < JR_LIM_MS)
+        return;
+    jr_lm.t = now;
+    if (jr_lm.pk >= jr_lm.db || now - jr_lm.hold >= JR_LIM_HOLD)
+        jr_lm.db = jr_lm.pk, jr_lm.hold = now;
+    jr_lm.pk = 0;
+}
+static void jr_lim_text(int32_t x, int32_t y, uint16_t bg)   /* "LIM 2.4" on the canvas */
+{
+    uint32_t d = jr_lm.db;
+    uint16_t c = !d ? RGB(110, 200, 120) : d <= 30u ? RGB(255, 210, 60) : RGB(255, 80, 70);
+    char b[8];
+    fmt_int(b, (int32_t)(d / 10u));
+    if (d) {
+        uint32_t n = str_len(b);
+        b[n] = '.', b[n + 1u] = (char)('0' + d % 10u), b[n + 2u] = 0;
+    }
+    x = cv_text(x, y, &AF_S, "LIM", ux_mix(bg, JR_WHITE, 65)) + 5;
+    cv_text(x, y + AF_S.asc - AF_M.asc, &AF_M, b, c);   /* (a size up, on LIM's baseline) */
+    jr_lm.drawn = (uint16_t)d;
+}
+static void jr_draw_lim(const yei_panel_t *pn)          /* the number alone, when it changes */
+{
+    if (jr_lm.db == jr_lm.drawn)
+        return;
+    cv_begin(JR_LIM_W, AF_S.h, pn->band2);
+    jr_lim_text(0, 0, pn->band2);
+    cv_blit(JR_LIM_X, 240 - JR_FOOT_H + 2);
+}
+static void jr_draw_bank(const yei_panel_t *pn)
+{
+    static uint32_t last;
+    const track_t *t = TSEL;
+    const yei_page_t *pg = &pn->pg[jr_page % 3u];
+    uint32_t cur = jr_cur(t), lay = jr_patch || jr_write, h;
+    uint32_t l = jr_write ? JR_LUSER : jr_patch ? jr_plist % JR_NLIST : jr_list_cur(t), n = jr_list_len(l);
+    uint32_t idx = lay ? jr_list_at(l, jr_ppage * 8u) : cur;   /* (PATCH / WRITE: the page's first) */
+    int32_t x, cx;
+    const char *sub = "";
+    const char *pgn = jr_write ? "WRITE" : jr_patch ? "PATCH" : jr_view_t && jr_view == 2 ? "ENV" : jr_pads ? "PADS" :
+                      pg->name;
+    uint16_t pc = jr_write ? JR_LED_ON : jr_patch ? JR_PURPLE : (jr_view_t && jr_view == 2) || jr_pads ? JR_WHITE :
+                  ux_mix(pg->col, JR_WHITE, 15);
+    int ed = !lay && cur != YEI_NONE && cur / YEI_GSIZE != YEI_GU &&
+             yei_store_edited((uint16_t)cur);   /* EDITED: the user's version of the preset playing */
+    char num[12];
+    if (lay)                                            /* PATCH / WRITE: the list browsed */
+        sub = JR_SYN_NAME[l];
+    else if (l == JR_LUSER)
+        sub = "J-FAV";
+    else if (l == JR_L106 && idx != YEI_NONE)           /* J-106: the model the preset comes from */
+        sub = YEI_GROUPS[idx / YEI_GSIZE].model ? YEI_GROUPS[idx / YEI_GSIZE].model : "";
+    if (lay)                                            /* "9-16" */
+        jr_range(num, jr_ppage, n);
+    else if (cur == YEI_NONE)
+        str_cpy(num, "-", sizeof num);
+    else
+        fmt_int(num, (int32_t)jr_lin(cur) + 1);
+    h = jr_hs(jr_hs(jr_hs(jr_h(jr_h(jr_h(2166136261u, l), (uint32_t)(uintptr_t)pn), (uint32_t)ed), pgn), num), sub);
+    h = jr_h(jr_h(h, smk_fbank), pc);
+    if (h == last && !ui.force)
+        return;
+    last = h;
+    cv_begin(240, JR_FOOT_H, pn->band2);
+    x = jr_draw_fbank(pn->band2);
+    cv_text(9, 2, &AF_S, "KNOBS", ux_mix(pn->band2, JR_WHITE, 65));
+    jr_lim_text(JR_LIM_X, 2, pn->band2);
+    {
+        const aafont_t *pf = text_w(&AF_P, pgn) <= 100 ? &AF_P : &AF_J, *nf = &AF_J;
+        int32_t xe = cv_text(9, 41 - (int32_t)pf->asc, pf, pgn, pc) + 6, xm = JR_FB_L - 6, nw;
+        (void)x;
+        /* the number's centre between the page and the ENV pill (the wider: still when the bank changes); one
+         * that would touch them (PATCH's "145-152") in the room left, a size down if it must */
+        cx = (118 + JR_FB_L) / 2 + 4;
+        if (text_w(nf, num) > xm - xe)
+            nf = &AF_M;
+        nw = text_w(nf, num);
+        if (cx - nw / 2 < xe)
+            cx = xe + nw / 2;
+        if (cx + (nw + 1) / 2 > xm)
+            cx = xm - (nw + 1) / 2;
+        cv_text_in(cx - nw / 2 - 2, 41 - (int32_t)nf->asc, nw + 4, nf, num, ux_mix(pn->band2, JR_WHITE, 80), pn->band2);
+    }
+    if (ed) {
+        cv_rrect(cx - 24, 4, 48, 13, 3, JR_WHITE, pn->band2);
+        cv_text_in(cx - 24, 4 + CAP_IN(S, 13), 48, &AF_S, "EDITED", pn->band2, JR_WHITE);
+    } else if (sub[0]) {
+        cv_text_in(cx - 30, 4 + CAP_IN(S, 13), 60, &AF_S, sub, ux_mix(pn->band2, JR_WHITE, 65), pn->band2);
+    }
+    cv_blit(0, 240 - JR_FOOT_H);
+}
+
+/* the page's 8 bars, always: the knob touched last (or the first) framed white, its name and value above */
+/* YEI-P-14: a knob that is not the preset's (VOLUME, REV TYPE, DLY TYPE, DLY TIME, TUNE: globals, not saved with it) */
+static int jr_kglobal(const yei_knob_t *k)
+{
+    return k && (k->param == YEI_K_VOLUME || k->param == YEI_K_REVTYPE || k->param == YEI_K_DLYTYPE ||
+                 k->param == YEI_K_DLYTIME || k->param == YEI_K_TUNE);
+}
+/* .. its label's colour: teal (a G after the long name when it is the one shown); the preset's own: gray / white hot */
+#define JR_GLOBAL_COL JR_TEAL
+static uint8_t jr_cstrip;              /* the centre's strip being drawn (jr_draw_center): 0 the line of the knob's
+                                        * name and value (rows 0..22), 1 the rest (rows 23..124) */
+static void jr_center_knobs(const yei_panel_t *pn)
+{
+    const yei_page_t *pg = &pn->pg[jr_page % 3u];
+    char n[16], v[24];
+    uint32_t k;
+    for (k = 0; jr_cstrip && k < 8u; k++) {
+        const yei_knob_t *kn = jr_knob(k);
+        int32_t x = JR_BAR_X + (int32_t)k * 28, nv, hgt, hot = k == jr_hot;
+        uint16_t c;
+        if (!kn)
+            continue;                                   /* (an empty knob: no bar) */
+        nv = jr_kshow(k, n, v);
+        c = kn->col ? kn->col : pg->col;
+        hgt = clamp(nv, 0, 100) * (JR_BAR_H - 1) / 100;
+        if (hot)                                        /* the knob touched last: framed white, 1 px outside */
+            cv_rect(x - 1, JR_BAR_Y - 1, 14, JR_BAR_H + 2, JR_WHITE);
+        cv_rect(x, JR_BAR_Y, 12, JR_BAR_H, JR_TRACK);   /* the track, 12 px; the bar 8 px in it */
+        if (kn->show >= 2u) {                           /* signed: from the middle */
+            int32_t m = JR_BAR_Y + JR_BAR_H / 2, hh = (JR_BAR_H - 1) / 2;
+            cv_rect(x + 2, m, 8, 1, JR_GRAY);
+            if (hgt >= hh)
+                cv_rect(x + 2, JR_BAR_B - hgt, 8, hgt - hh + 1, c);
+            else
+                cv_rect(x + 2, m, 8, hh - hgt + 1, c);
+        } else {
+            if (!hgt && nv > 0)                         /* (a little: 2 px, as UX's mock-up) */
+                hgt = 2;
+            cv_rect(x + 2, JR_BAR_B - hgt + 1, 8, hgt, c);
+        }
+        cv_text_in(x - 8, JR_BAR_B + 1, 28, &AF_S, kn->lab, jr_kglobal(kn) ? JR_GLOBAL_COL : hot ? JR_WHITE : JR_GRAY,
+                   JR_BLACK);
+    }
+    if (jr_cstrip)
+        return;
+    k = jr_knob(jr_hot) ? jr_hot : jr_first_knob();
+    jr_kshow(k, n, v);
+    if (jr_kglobal(jr_knob(k))) {                       /* "VOLUME G": global, not the preset's (YEI-P-14) */
+        int32_t x = cv_text(10, 3, &AF_M, n, JR_GLOBAL_COL);   /* (capitals on rows 83..93: UX's 84..93) */
+        cv_text(x + 6, 4, &AF_S, "G", JR_GLOBAL_COL);
+    } else
+        cv_text(10, 3, &AF_M, n, pg->col);
+    cv_text_r(230, 3, &AF_M, v, JR_WHITE, JR_BLACK);
+}
+
+/* an envelope's four segments: v = A D S R (0..127), its colour; hot: the segment drawn thicker (-1 none) */
+static void jr_env_line(const int32_t *v, uint16_t c, int32_t hot)
+{
+    int32_t a = 6 + v[0] * 50 / 127, d = 6 + v[1] * 50 / 127, r = 6 + v[3] * 50 / 127;
+    int32_t top = JR_BAR_Y, bot = JR_BAR_B - 2, s = bot - v[2] * (bot - top) / 127;
+    int32_t x0 = 12, x1 = x0 + a, x2 = x1 + d, x3 = 228 - r, x4 = 228;
+    cv_line_t(x0, bot, x1, top, c, hot == 0 ? 3 : 2);
+    cv_line_t(x1, top, x2, s, c, hot == 1 ? 3 : 2);
+    cv_line_t(x2, s, x3, s, c, hot == 2 ? 3 : 2);
+    cv_line_t(x3, s, x4, bot, c, hot == 3 ? 3 : 2);
+}
+
+/* the envelope view: the patch's ADSR in grey, the faders' in colour (one line where they have it), and under it
+ * A D S R, an arrow by each fader still to reach the patch's value (the way to move it) */
+static void jr_center_env(void)
+{
+    static const char *const L[4] = {"A", "D", "S", "R"};
+    const track_t *t = TSEL;
+    int32_t pv[4], fv[4], k, y;
+    jr_catch_check(t);
+    for (k = 0; k < 4; k++) {
+        pv[k] = clamp(t->p[P_ATK + k], 0, 127);
+        fv[k] = (jr_caught >> k) & 1u ? pv[k] : clamp(JR_FADER(k), 0, 127);
+    }
+    if (!jr_cstrip) {
+        cv_text(10, 3, &AF_M, jr_name, JR_WHITE);
+        cv_text_r(230, 3, &AF_M, jr_val, JR_AMBER, JR_BLACK);
+        return;
+    }
+    cv_rect(8, JR_BAR_B - 2, 224, 1, JR_TRACK);
+    if (jr_caught != 0x0Fu)
+        jr_env_line(pv, JR_GRAY, -1);                   /* the patch's */
+    jr_env_line(fv, JR_AMBER, jr_fhot < 4u ? (int32_t)jr_fhot : -1);   /* the faders' */
+    for (k = 0; k < 4; k++) {
+        int32_t cx = 30 + k * 58, caught = (jr_caught >> k) & 1u;
+        cv_text(cx - 12, JR_BAR_B + 1, &AF_S, L[k], caught ? JR_WHITE : JR_GRAY);
+        if (caught)
+            continue;
+        for (y = 0; y < 6; y++)                         /* the arrow: up (the fader under the value) or down */
+            cv_rect(cx + 6 - (fv[k] < pv[k] ? y : 5 - y), JR_BAR_B + 4 + y, 1 + 2 * (fv[k] < pv[k] ? y : 5 - y), 1, JR_AMBER);
+    }
+}
+
+/* the 8 presets of the page chosen (PATCH), or the 8 USER slots of the page chosen (WRITE: red): each its number in
+ * its list (Yei 0.3) and its name */
+static void jr_center_patch(void)
+{
+    const track_t *t = TSEL;
+    uint32_t k, cur = jr_cur(t), l = jr_write ? JR_LUSER : jr_plist % JR_NLIST, n = jr_list_len(l);
+    if (!jr_cstrip)
+        return;                                         /* (all of it below the line of the bars' frame) */
+    for (k = 0; k < 8u; k++) {
+        uint32_t lin = jr_ppage * 8u + k, idx = lin < n ? jr_list_at(l, lin) : YEI_NONE;
+        int32_t x = k < 4u ? 6 : 122, y = JR_BAR_Y + 2 + (int32_t)(k % 4u) * 24;
+        char nm[17], nb[8], nf[20];
+        int cur1 = idx != YEI_NONE && idx == cur, has = idx != YEI_NONE && jr_name_of(idx, nm);
+        if (idx == YEI_NONE)
+            continue;                                   /* (past the list's last: nothing) */
+        fmt_int(nb, (int32_t)lin + 1);
+        if (cur1)
+            cv_rrect(x, y, 112, 22, 4, jr_write ? RGB(70, 14, 20) : RGB(42, 35, 56), JR_BLACK);
+        cv_text_r(x + 24, y + CAP_IN(S, 22), &AF_S, nb, jr_write ? JR_LED_ON : cur1 ? JR_LED_ON : JR_GRAY,
+                  cur1 ? (jr_write ? RGB(70, 14, 20) : RGB(42, 35, 56)) : JR_BLACK);
+        text_fit(nf, sizeof nf, has ? nm : "(empty)", &AF_S, 82);   /* (the name: what fits in the row, ...) */
+        cv_text_on(x + 28, y + CAP_IN(S, 22), &AF_S, nf, cur1 ? JR_WHITE : has ? JR_GRAY : JR_TRACK,
+                   cur1 ? (jr_write ? RGB(70, 14, 20) : RGB(42, 35, 56)) : JR_BLACK);
+    }
+}
+
+/* (Yei 0.3) the PADS page: the 16 pads as two rows of 8 (as on the keyboard), each a square in the colour its LED
+ * shows now (jr_pad_col): lit filled (a step of several, RANGE, LFO WAVE ..: the light the LED gives), off its 1 px
+ * outline in the pad's colour; a free pad a gray outline. Its label under it (yei_pad_t.lab, else its name; two words:
+ * a line each) in light gray, whatever the state. The line on top: the knob of the page the knobs edit (the one shown
+ * before PADS), as on the other pages */
+static void jr_center_pads(const yei_panel_t *pn)
+{
+    uint32_t p, lit, c;
+    if (!jr_cstrip) {
+        jr_center_knobs(pn);
+        return;
+    }
+    for (p = 0; p < 16u; p++) {
+        const yei_pad_t *pd = jr_pad_def(pn, p);     /* (pad 16: the framework's TAP) */
+        const char *s = pd->lab ? pd->lab : pd->name;
+        int32_t x = (int32_t)(p % 8u) * 30, y = 24 + (int32_t)(p / 8u) * 43, sp = -1, i;
+        char b[12];
+        uint8_t q[3];
+        (void)jr_pad_col(pn, p, &lit);
+        c = pd->col ? pd->col : 0x404046u;              /* (off: the outline in its colour; free: gray) */
+        for (i = 0; i * i < (lit ? (int32_t)lit : 100) * 100; i++)   /* (the LED's light in the screen's codes, gamma 2) */
+            ;
+        jr_rgb(c, (uint32_t)i, q);
+        cv_rrect(x + 6, y, 18, 18, 4, RGB(q[0], q[1], q[2]), JR_BLACK);
+        if (!lit)                                       /* (0.4, QA R-03: 18 px, two label lines fit both rows) */
+            cv_rrect(x + 7, y + 1, 16, 16, 3, JR_BLACK, JR_BLACK);
+        if (!s)
+            continue;                                   /* (a free pad) */
+        str_cpy(b, s, sizeof b);
+        for (i = 0; b[i]; i++)
+            if (b[i] == ' ')
+                sp = i;                                 /* (two words: split at the last space) */
+        if (sp >= 0)
+            b[sp] = 0;
+        y += 20 - (int32_t)AF_S_CAP_Y;                  /* (the capitals 2 px under the square) */
+        cv_text_in(x, y, 30, &AF_S, b, RGB(216, 216, 216), JR_BLACK);
+        if (sp >= 0)
+            cv_text_in(x, y + 10, 30, &AF_S, b + sp + 1, RGB(216, 216, 216), JR_BLACK);
+    }
+    {                                                   /* (0.4, QA UI-05) SEQ: the synth's; (0.6, JJ) PLAY / REC: */
+        int32_t x = cv_text(6, 113, &AF_S, "SEQ", JR_GRAY) + 4;   /* the synth before / after, both: J-FAV */
+        x = cv_text(x, 113, &AF_S, pn->seq_name[0] ? pn->seq_name[0] : "-", JR_WHITE) + 12;
+        x = cv_text(x, 113, &AF_S, "PLAY/REC", JR_GRAY) + 4;
+        cv_text(x, 113, &AF_S, "SYNTH", JR_WHITE);
+    }
+}
+
+/* (Yei 0.4, JJ) PARA's list: the three pages side by side, 8 rows each, a knob's label in its page's colour and its
+ * value; the page the knobs edit brighter, its touched knob white. The line above: as the bars' */
+#define JR_LV_ROW 12
+static void jr_center_list(const yei_panel_t *pn)
+{
+    uint32_t pg, k, keep = jr_page, np = jr_npage(pn);
+    char n[16], v[24];
+    if (!jr_cstrip) {
+        jr_center_knobs(pn);
+        return;
+    }
+    for (pg = 0; pg < np; pg++) {
+        int32_t x = (int32_t)pg * 80;
+        uint16_t pc = pn->pg[pg].col;
+        jr_page = (uint8_t)pg;
+        for (k = 0; k < 8u; k++) {
+            const yei_knob_t *kn = jr_knob(k);
+            int32_t y = JR_BAR_Y + 2 + (int32_t)k * JR_LV_ROW, cur = pg == keep, hot = cur && k == jr_hot;
+            if (!kn)
+                continue;
+            jr_kshow(k, n, v);
+            v[8] = 0;                                   /* (a long name: its first 8 letters) */
+            cv_text(x + 4, y, &AF_S, kn->lab, hot ? JR_WHITE : cur ? pc : JR_GRAY);
+            cv_text_r(x + 76, y, &AF_S, v, hot || cur ? JR_WHITE : JR_GRAY, JR_BLACK);
+        }
+        if (pg)
+            cv_rect(x, JR_BAR_Y + 2, 1, 8 * JR_LV_ROW - 2, JR_TRACK);
+    }
+    jr_page = (uint8_t)keep;
+}
+
+static void jr_draw_center(const yei_panel_t *pn)
+{
+    static uint32_t last;
+    uint32_t v = jr_patch || jr_write ? 3u : jr_view_t && jr_view == 2u ? 2u : jr_plv ? 4u : jr_pads ? 1u : 0u, h, k, l;
+    h = jr_h(jr_h(jr_h(jr_h(2166136261u, v), jr_page), jr_hot), (uint32_t)(uintptr_t)pn);
+    if (v <= 1u || v == 4u) {                           /* the bars (PADS: its knob's line): what they show */
+        char n[16], s[24];
+        uint32_t keep = jr_page, pg;
+        for (k = 0; k < 8u; k++)
+            h = jr_hs(jr_h(h, (uint32_t)jr_kshow(k, n, s)), s);
+        for (pg = 0; v == 4u && pg < 3u; pg++) {         /* (the list: every page's) */
+            jr_page = (uint8_t)pg;
+            for (k = 0; k < 8u; k++)
+                h = jr_hs(jr_h(h, (uint32_t)jr_kshow(k, n, s)), s);
+        }
+        jr_page = (uint8_t)keep;
+        for (k = 0; v && k < 16u; k++)                  /* PADS: what the LEDs show */
+            h = jr_h(h, jr_pad_col(pn, k, &l));
+    } else if (v == 3u) {
+        h = jr_h(jr_h(jr_h(jr_h(h, jr_plist), jr_ppage), jr_write), jr_cur(TSEL));
+    } else {
+        h = jr_hs(jr_hs(jr_h(h, (uint32_t)JR_FADER(0) | (uint32_t)JR_FADER(1) << 8 | (uint32_t)JR_FADER(2) << 16 |
+                                    (uint32_t)JR_FADER(3) << 24), jr_name), jr_val);
+        h = jr_h(jr_h(h, jr_caught), (uint32_t)TSEL->p[P_ATK] | (uint32_t)TSEL->p[P_DEC] << 8 |
+                 (uint32_t)TSEL->p[P_SUS] << 16 | (uint32_t)TSEL->p[P_REL] << 24);
+    }
+    if (h == last && !ui.force)
+        return;
+    last = h;
+    /* 125 rows, more than the canvas (CV_MAX, 124): two strips, the line of the knob's name and value (rows 0..22)
+     * and the rest from the bars' white frame down; each drawn whole, cv_oy moving it up (nothing crosses row 23) */
+    for (k = 0; k < 2u; k++) {
+        int32_t y0 = k ? JR_BAR_Y - 1 : 0, hh = k ? JR_CTR_H - (JR_BAR_Y - 1) : JR_BAR_Y - 1;
+        cv_begin(240, (uint32_t)hh, JR_BLACK);
+        cv_oy = -y0;
+        jr_cstrip = (uint8_t)k;
+        if (v == 3u)
+            jr_center_patch();
+        else if (v == 2u)
+            jr_center_env();
+        else if (v == 4u)
+            jr_center_list(pn);
+        else if (v == 1u)
+            jr_center_pads(pn);
+        else
+            jr_center_knobs(pn);
+        cv_oy = 0;
+        cv_blit(0, (uint32_t)(JR_HEAD_H + JR_BAND_H + y0));
+    }
+}
+
+/* at power-on (main.c, after the session restored): one instrument. Track 1 plays a Yei synth (an old session with
+ * another engine goes back to J-106's A11) with its patch loaded again through the store, as the Juno at power-on
+ * (changes that were not saved are gone); tracks 2..4 play JUNO, muted; HOME on the panel's screen */
+static uint8_t jr_old_cleared;                 /* main.c, from storage.c st_owner_cleared: another firmware's data was
+                                                * cleared on this boot (host tests set it) */
+static uint16_t jr_last_on = YEI_NONE;            /* main.c, from yei_last.c: the preset that was playing at power-off */
+static void jr_boot(void)
+{
+    uint32_t i, was = jr_last_on;
+    for (i = 0; i < JR_NLIST; i++)                      /* (the lists' last played: from power-on) */
+        jr_last[i] = 0;
+    song.sel = 0;
+    for (i = 0; i < NTRK; i++) {
+        track_t *t = &trk[i];
+        if (!i && (was != YEI_NONE || yei_panel_for((uint8_t)eng_idx(t->eng_req)))) {
+            uint32_t c = jr_cur(t);                     /* (a U slot too: the session keeps it, project.c) */
+            int ok = (was != YEI_NONE && jr_load_q(was, 1)) || (c != YEI_NONE && jr_load_q(c, 1));
+            if (!ok && t->user) {                       /* (that slot emptied since: the preset it came from) */
+                t->user = 0;
+                c = jr_cur(t);
+                ok = c != YEI_NONE && jr_load_q(c, 1);
+            }
+            if (!ok)
+                jr_load_q(0, 1);                        /* (a sound from elsewhere: A11) */
+        } else if (eng_idx(t->eng_req) != ENGI_JUNO) {
+            set_engine_of(t, ENGI_JUNO);
+        }
+        if (i)
+            t->p[P_MUTE] = 1;
+    }
+#if YEI
+    rp_put(RP_CLICK, 0);                                /* (0.4, QA: a CLICK, a COUNT-IN or AUTO SELECT set on 0.3 */
+    rp_put(RP_COUNTIN, 0);                              /* stays off: their rows are gone, only synths) */
+    ui_rec_prefs &= (uint8_t)~(PREF_MIDI_FOLLOW >> 8);
+    if (mch_get(0) >= MCH_N - 1u)
+        mch_set(0, 0);                                  /* (0.4, QA: OFF is gone from MIDI CHANNEL: channel 1) */
+    song.g[G_ROUTE] = 5;                                /* (0.4, QA R-02: MIDI IN TRACK, its row gone: MENU > MIDI
+                                                         * CHANNEL is the channel track 1 listens to, OMNI or 1..16) */
+    ui_prefs &= ~PREF_RESTORE_OFF;                      /* (0.4, QA UI-10: RESTORE LAST is gone from MENU: always on, the
+                                                         * last preset played comes back at power-on, autosave) */
+#endif
+    {
+        uint32_t c = jr_cur(TSEL);
+        jr_plist = (uint8_t)jr_list_cur(TSEL);
+        jr_ppage = (uint8_t)(c == YEI_NONE ? 0u : jr_lin(c) / 8u);
+    }
+    jr_dirty = 0;
+    ui.home = 1;
+    ui.force = 1;
+    if (jr_old_cleared) {                               /* YEI-G-10: the first boot after another firmware (LIVEnPERF)
+                                                         * cleared its data: said once (the tag is ours from now on) */
+        jr_old_cleared = 0;
+        ui_message("OLD DATA CLEARED");
+        ui.msg_t = 250;
+    }
+}
+
+/* the whole screen (ui_draw.c ui_draw_page, on HOME with a Yei synth's track) */
+static void jr_draw(void)
+{
+    uint8_t mono = ux.mono, light = ux.light;
+    const yei_panel_t *pn = jr_pn();
+    if (!pn)
+        return;
+    if (pn != jr_pshown) {                              /* (another synth: its first page; jr_poll does it too) */
+        jr_pshown = pn;
+        jr_page = (uint8_t)(jr_pads ? 2u : 0u);         /* (0.3.1: PADS stays) */
+        jr_hot = jr_first_knob();
+        ui.force = 1;
+    }
+    if (mono || light) {                                /* the panel's screen keeps its colours in any palette (GREY */
+        ux.mono = ux.light = 0;                         /* and MONO would grey the text): the text ramps in colour */
+        ux.gen++;
+    }
+    jr_draw_status(pn);
+    jr_draw_name(pn);
+    jr_draw_center(pn);
+    jr_lim_poll();
+    jr_draw_bank(pn);
+    jr_draw_lim(pn);
+    if (mono || light) {
+        ux.mono = mono;
+        ux.light = light;
+        ux.gen++;
+    }
+    if (ui.msg_t == 1u && fm1_ms - ui.msg_ms < JR_MSG_MS)
+        ;                                               /* (Yei 0.3, JJ: a message stays 2.5 s at least (0.3.1); a new one
+                                                         * replaces it at once) */
+    else if (ui.msg_t && !--ui.msg_t && ui.msg2[0]) {   /* (the timers Felucca's drawing runs) */
+        str_cpy(ui.msg, ui.msg2, sizeof ui.msg);
+        ui.msg2[0] = 0;
+        ui.msg_t = 60;
+    }
+    if (ui.bpm_t)
+        ui.bpm_t--;
+    if (ui.hot_t)
+        ui.hot_t--;
+    if (ui.help_t)
+        ui.help_t--;
+    if (jr_view_t && !--jr_view_t)
+        jr_view = 0;
+    ui.force = 0;
+}
+#else
+#define JR106 0
+#endif
