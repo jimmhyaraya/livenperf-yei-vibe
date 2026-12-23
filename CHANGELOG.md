@@ -1,10 +1,19 @@
 # Changelog
 
+## VIBE FM SDK version, 0.6.7 (beta) — December 2026
+
+J-106: no faint hiss behind a fading note with CHORUS on. Nothing else changes; what you saved opens as it was.
+
 ## VIBE FM SDK version, 0.6.6 (beta) — December 2026
 
 The first public version built with the VIBE FM SDK: the eleven synths of the Yei Edition 0.6.6 with screens of their own
 for 480 x 320, touch, 16 lit pads, eight parameters a page and parameters for your DAW. What follows is the changelog of
 the SMK-37 keyboard firmware, whose sound engines and presets it shares.
+
+## LIVEnPERF Yei Edition 0.6.7 (beta) — December 2026
+
+- **J-106**: no faint hiss behind a sound with CHORUS, the one you could hear as a note faded. The chorus mixed its two
+  signals with too few bits; the sound itself is the same, in the factory presets and in what you saved.
 
 ## LIVEnPERF Yei Edition 0.6.6 (beta) — December 2026
 

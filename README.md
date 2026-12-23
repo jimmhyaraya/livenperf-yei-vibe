@@ -7,7 +7,7 @@ even using original service documents. By Jimmhy Araya. Free and open source (GP
 
 ![The eleven synths, their knobs and their pads](docs/screens-vibe.png)
 
-> **Beta (0.6.6).** Tested on a computer only: it has not been tried on VIBE hardware, which is not on sale yet.
+> **Beta (0.6.7).** Tested on a computer only: it has not been tried on VIBE hardware, which is not on sale yet.
 
 One `.wasm` file for every host of the [VIBE FM SDK](https://github.com/Vibe-FM-SDK/vibe-fm-sdk): the browser and the
 plugin today. This is not the keyboard firmware: for the M-VAVE SMK-37 Pro and Elite go to
